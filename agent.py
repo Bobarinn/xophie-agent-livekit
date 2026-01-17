@@ -11,8 +11,8 @@ from functools import wraps
 from dateutil import parser as date_parser
 from dateutil.relativedelta import relativedelta
 from dotenv import load_dotenv
-from supabase import create_client, Client
-from openai import OpenAI
+import hashlib
+# Supabase import removed - agent now uses backend APIs exclusively
 import httpx
 
 from livekit import api
@@ -40,8 +40,6 @@ from livekit.plugins.turn_detector.multilingual import MultilingualModel
 
 # --- CONSTANTS ---
 DEFAULT_APPOINTMENT_DURATION_MINUTES = 30  # Fallback if service type duration not available
-EMBEDDING_MODEL = "text-embedding-3-small"  # OpenAI embedding model
-EMBEDDING_DIMENSIONS = 1536  # Dimensions for text-embedding-3-small
 
 # Retry configuration
 MAX_RETRIES = 3
@@ -154,36 +152,6 @@ logging.basicConfig(
 
 logger = logging.getLogger("dental-agent")
 logger.setLevel(logging.INFO)
-
-# --- LAZY INITIALIZATION ---
-_supabase_client: Optional[Client] = None
-_openai_client: Optional[OpenAI] = None
-
-
-def get_supabase_client() -> Client:
-    """Get or create the Supabase client (lazy initialization)"""
-    global _supabase_client
-    if _supabase_client is None:
-        SUPABASE_URL = os.getenv("SUPABASE_URL")
-        SUPABASE_KEY = os.getenv("SUPABASE_SERVICE_ROLE_KEY")
-        if not SUPABASE_URL or not SUPABASE_KEY:
-            raise ValueError(
-                "SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY must be set in environment variables"
-            )
-        _supabase_client = create_client(SUPABASE_URL, SUPABASE_KEY)
-    return _supabase_client
-
-
-def get_openai_client() -> OpenAI:
-    """Get or create the OpenAI client (lazy initialization)"""
-    global _openai_client
-    if _openai_client is None:
-        api_key = os.getenv("OPENAI_API_KEY")
-        if not api_key:
-            raise ValueError("OPENAI_API_KEY must be set in environment variables")
-        _openai_client = OpenAI(api_key=api_key)
-    return _openai_client
-
 
 # --- RETRY DECORATOR ---
 def async_retry(max_retries: int = MAX_RETRIES, initial_delay: float = INITIAL_RETRY_DELAY,
@@ -303,9 +271,10 @@ def normalize_text_for_tts(text: str) -> str:
     # Convert en dash (–) to hyphen
     text = text.replace('–', '-')
     
-    # Convert curly quotes to straight quotes (optional, but safer)
-    text = text.replace('"', '"').replace('"', '"')  # Double quotes
-    text = text.replace(''', "'").replace(''', "'")  # Single quotes
+    # Convert curly quotes to straight quotes using explicit Unicode codepoints
+    # This ensures correct behavior regardless of file encoding
+    text = text.replace('\u201c', '"').replace('\u201d', '"')  # " " → "
+    text = text.replace('\u2018', "'").replace('\u2019', "'")  # ' ' → '
     
     # Convert ellipsis (…) to three periods
     text = text.replace('…', '...')
@@ -475,14 +444,19 @@ def parse_time_slot(time_slot_str: str, timezone: Optional[str] = None) -> Tuple
 # --- DATABASE LAYER ---
 class DatabaseHelper:
     """
-    Handles all interactions with Supabase. 
-    All queries are scoped to a specific organization_id for multi-tenancy.
+    Handles all interactions with the backend API (no direct database access).
+    All operations are scoped to a specific organization_id for multi-tenancy.
     Initialized with agent_id (from metadata), which is resolved to organization_id.
+    
+    SECURITY: This class uses backend APIs exclusively. No direct database access.
+    The agent only needs AGENT_API_KEY, not SUPABASE_SERVICE_ROLE_KEY.
     
     Features:
     - Caching for agent config (5-minute TTL)
     - Metrics collection for monitoring
     - Automatic retry with exponential backoff
+    - Structured logging with correlation IDs
+    - Idempotency keys for write operations
     """
 
     def __init__(self, agent_id: str, organization_id: Optional[str] = None):
@@ -490,8 +464,9 @@ class DatabaseHelper:
         self.organization_id: Optional[str] = organization_id
         self.organization_timezone: Optional[str] = None
         self.organization_transfer_number: Optional[str] = None
-        self.client: Optional[Client] = None
-        self._initialized = False
+        
+        # Call tracking
+        self._call_id: Optional[str] = None
         
         # Caching
         self._config_cache: Optional[Dict[str, str]] = None
@@ -499,14 +474,6 @@ class DatabaseHelper:
         
         # Metrics
         self.metrics = MetricsCollector()
-
-    def _ensure_client(self) -> Client:
-        if not self._initialized:
-            self.client = get_supabase_client()
-            self._initialized = True
-        if self.client is None:
-            raise RuntimeError("Supabase client not available")
-        return self.client
 
     async def get_agent_config(self) -> Dict[str, str]:
         """Get agent configuration with caching (5-minute TTL)."""
@@ -520,95 +487,78 @@ class DatabaseHelper:
         
         self.metrics.record_cache_miss()
         
-        # Cache miss - fetch from database
+        # Cache miss - fetch from backend API (no direct DB access)
         try:
-            config = await self._fetch_agent_config_from_db()
+            config = await self._fetch_agent_config_from_api()
             self._config_cache = config
             self._config_cache_time = datetime.now()
             return config
         except Exception as e:
             # If cache exists but expired, return stale cache on error (resilience)
             if self._config_cache:
-                logger.warning(f"DB fetch failed, using stale cache: {e}")
+                logger.warning(f"API fetch failed, using stale cache: {e}")
                 return self._config_cache
             logger.error(f"Error fetching agent config: {e}")
             return self._get_fallback_config()
 
     @async_retry(max_retries=2, exceptions=(Exception,))
-    async def _fetch_agent_config_from_db(self) -> Dict[str, str]:
-        """Internal method to fetch agent config from database."""
+    async def _fetch_agent_config_from_api(self) -> Dict[str, str]:
+        """Fetch agent config from backend API (no direct DB access)."""
+        import time
+        start_time = time.time()
+        
+        backend_url = os.getenv("BACKEND_URL", "http://localhost:8000")
+        api_key = os.getenv("AGENT_API_KEY")
+
+        # Auto-convert HTTP to HTTPS for ngrok URLs
+        if backend_url.startswith("http://") and "ngrok" in backend_url:
+            backend_url = backend_url.replace("http://", "https://", 1)
+
         try:
-            client = self._ensure_client()
-            self.metrics.record_db_query()
+            async with httpx.AsyncClient(follow_redirects=True, timeout=API_TIMEOUT_SECONDS) as client:
+                headers = {"Content-Type": "application/json"}
+                if api_key:
+                    headers["X-API-Key"] = api_key
 
-            # If organization_id was provided, we can skip agent lookup
-            if not self.organization_id:
-                logger.info(f"Fetching organization_id from agent record for {self.agent_id}")
-                response = (
-                    client.table("agents")
-                    .select("organization_id, system_prompt, first_message, voice_id, agent_name")
-                    .eq("agent_id", self.agent_id)
-                    .execute()
+                response = await client.get(
+                    f"{backend_url}/agents/agent/config",
+                    params={"agent_id": self.agent_id},
+                    headers=headers,
                 )
-                if not response.data:
-                    logger.warning(f"Agent {self.agent_id} not found in database")
-                    return self._get_fallback_config()
 
-                agent_data = response.data[0]
-                self.organization_id = agent_data.get("organization_id")
-                if not self.organization_id:
-                    logger.error(f"Agent {self.agent_id} has no organization_id")
-                    return self._get_fallback_config()
+            duration_ms = (time.time() - start_time) * 1000
+            self.metrics.record_api_call("agents/agent/config", duration_ms, response.status_code == 200)
+
+            if response.status_code == 200:
+                data = response.json()
                 
-                agent_system_prompt = agent_data.get("system_prompt", "")
-                agent_first_message = agent_data.get("first_message", "")
-                agent_voice_id = agent_data.get("voice_id")
-                agent_name = agent_data.get("agent_name", "")
-            else:
-                logger.info(f"Using organization_id from dispatch: {self.organization_id}")
-                response = (
-                    client.table("agents")
-                    .select("system_prompt, first_message, voice_id, agent_name")
-                    .eq("agent_id", self.agent_id)
-                    .execute()
-                )
-                if not response.data:
-                    logger.warning(f"Agent {self.agent_id} not found in database")
-                    return self._get_fallback_config()
-                
-                agent_data = response.data[0]
-                agent_system_prompt = agent_data.get("system_prompt", "")
-                agent_first_message = agent_data.get("first_message", "")
-                agent_voice_id = agent_data.get("voice_id")
-                agent_name = agent_data.get("agent_name", "")
-
-            org_response = (
-                client.table("organizations")
-                .select("name, timezone, transfer_number")
-                .eq("organization_id", self.organization_id)
-                .execute()
-            )
-
-            organization_name = "Dental Office"
-            if org_response.data:
-                org_data = org_response.data[0]
-                organization_name = org_data.get("name", "Dental Office")
+                # Store organization details
+                self.organization_id = data.get("organization_id")
+                org_data = data.get("organization", {})
                 self.organization_timezone = org_data.get("timezone", "UTC")
                 self.organization_transfer_number = org_data.get("transfer_number")
-            else:
-                self.organization_timezone = "UTC"
-                self.organization_transfer_number = None
+                
+                logger.info(
+                    f"agent_config_loaded | agent_id={self.agent_id} | "
+                    f"org_id={self.organization_id} | latency_ms={duration_ms:.0f}"
+                )
 
-            return {
-                "system_prompt": agent_system_prompt,
-                "first_message": agent_first_message,
-                "voice_id": agent_voice_id,
-                "office_name": organization_name,
-                "agent_name": agent_name,
-            }
+                return {
+                    "system_prompt": data.get("system_prompt", ""),
+                    "first_message": data.get("first_message", ""),
+                    "voice_id": data.get("voice_id"),
+                    "office_name": data.get("office_name") or org_data.get("name", "Dental Office"),
+                    "agent_name": data.get("agent_name", "Assistant"),
+                }
+            else:
+                logger.warning(
+                    f"agent_config_api_error | status={response.status_code} | "
+                    f"agent_id={self.agent_id}"
+                )
+                return self._get_fallback_config()
 
         except Exception as e:
-            logger.error(f"Error fetching agent config for {self.agent_id}: {e}")
+            logger.error(f"agent_config_exception | error={str(e)[:100]} | agent_id={self.agent_id}")
             return self._get_fallback_config()
 
     def _get_fallback_config(self) -> Dict[str, str]:
@@ -631,69 +581,383 @@ class DatabaseHelper:
         """Get the transfer number for this organization."""
         return self.organization_transfer_number
 
+    # =========================================================================
+    # Patient API methods (no direct Supabase access)
+    # =========================================================================
+    
+    @async_retry(max_retries=2, exceptions=(Exception,))
+    async def lookup_patient_via_api(
+        self,
+        phone: Optional[str] = None,
+        email: Optional[str] = None,
+        name: Optional[str] = None,
+        dob: Optional[str] = None,
+    ) -> Dict:
+        """
+        Look up a patient via backend API.
+        Returns dict with: found, multiple, count, message, patient
+        """
+        import time
+        start_time = time.time()
+        
+        backend_url = os.getenv("BACKEND_URL", "http://localhost:8000")
+        api_key = os.getenv("AGENT_API_KEY")
+
+        if backend_url.startswith("http://") and "ngrok" in backend_url:
+            backend_url = backend_url.replace("http://", "https://", 1)
+
+        try:
+            organization_id = self._ensure_organization_id()
+            ctx = self._log_context()
+            
+            payload = {"organization_id": organization_id}
+            if phone:
+                payload["phone"] = normalize_phone_number(phone)
+            if email:
+                payload["email"] = email.lower().strip()
+            if name:
+                payload["name"] = name.strip()
+            if dob:
+                payload["dob"] = dob
+
+            async with httpx.AsyncClient(follow_redirects=True, timeout=API_TIMEOUT_SECONDS) as client:
+                headers = {"Content-Type": "application/json"}
+                if api_key:
+                    headers["X-API-Key"] = api_key
+
+                response = await client.post(
+                    f"{backend_url}/patients/agent/lookup",
+                    json=payload,
+                    headers=headers,
+                )
+
+                duration_ms = (time.time() - start_time) * 1000
+                self.metrics.record_api_call("patients/agent/lookup", duration_ms, response.status_code == 200)
+
+                if response.status_code == 200:
+                    data = response.json()
+                    logger.info(
+                        f"patient_lookup_api | found={data.get('found')} | "
+                        f"multiple={data.get('multiple')} | latency_ms={duration_ms:.0f} | "
+                        f"agent_id={ctx['agent_id']} | call_id={ctx['call_id']}"
+                    )
+                    return data
+                else:
+                    logger.warning(
+                        f"patient_lookup_api_error | status={response.status_code} | "
+                        f"agent_id={ctx['agent_id']}"
+                    )
+                    return {"found": False, "multiple": False, "count": 0, "message": "API error", "patient": None}
+
+        except Exception as e:
+            ctx = self._log_context()
+            logger.error(f"patient_lookup_exception | error={str(e)[:100]} | agent_id={ctx['agent_id']}")
+            return {"found": False, "multiple": False, "count": 0, "message": str(e), "patient": None}
+
+    @async_retry(max_retries=2, exceptions=(Exception,))
+    async def create_patient_via_api(
+        self,
+        full_name: str,
+        dob: str,
+        phone: Optional[str] = None,
+        email: Optional[str] = None,
+    ) -> Tuple[bool, str, Optional[Dict]]:
+        """
+        Create a new patient via backend API.
+        Returns tuple: (success, message, patient_data)
+        """
+        import time
+        start_time = time.time()
+        
+        backend_url = os.getenv("BACKEND_URL", "http://localhost:8000")
+        api_key = os.getenv("AGENT_API_KEY")
+
+        if backend_url.startswith("http://") and "ngrok" in backend_url:
+            backend_url = backend_url.replace("http://", "https://", 1)
+
+        try:
+            organization_id = self._ensure_organization_id()
+            ctx = self._log_context()
+            
+            payload = {
+                "organization_id": organization_id,
+                "full_name": full_name.strip(),
+                "date_of_birth": dob,
+            }
+            if phone:
+                payload["phone"] = normalize_phone_number(phone)
+            if email:
+                payload["email"] = email.lower().strip()
+
+            # Generate idempotency key based on org + name + dob + phone/email
+            idem_source = f"{organization_id}:{full_name.lower().strip()}:{dob}"
+            if phone:
+                idem_source += f":{normalize_phone_number(phone)}"
+            idempotency_key = hashlib.sha256(idem_source.encode()).hexdigest()[:32]
+
+            async with httpx.AsyncClient(follow_redirects=True, timeout=API_TIMEOUT_SECONDS) as client:
+                headers = {
+                    "Content-Type": "application/json",
+                    "Idempotency-Key": idempotency_key,
+                }
+                if api_key:
+                    headers["X-API-Key"] = api_key
+                if ctx["call_id"]:
+                    headers["X-Call-ID"] = ctx["call_id"]
+
+                response = await client.post(
+                    f"{backend_url}/patients/agent",
+                    json=payload,
+                    headers=headers,
+                )
+
+                duration_ms = (time.time() - start_time) * 1000
+                self.metrics.record_api_call("patients/agent", duration_ms, response.status_code in (200, 201))
+
+                if response.status_code in (200, 201):
+                    data = response.json()
+                    patient = data.get("patient", data)
+                    logger.info(
+                        f"patient_created_api | patient_id={patient.get('patient_id')} | "
+                        f"latency_ms={duration_ms:.0f} | agent_id={ctx['agent_id']} | call_id={ctx['call_id']}"
+                    )
+                    return True, "OK", patient
+                elif response.status_code == 409:
+                    # Conflict - patient may already exist
+                    return False, "duplicate_patient", None
+                else:
+                    logger.warning(
+                        f"patient_create_api_error | status={response.status_code} | "
+                        f"body={response.text[:200]} | agent_id={ctx['agent_id']}"
+                    )
+                    return False, response.text[:200], None
+
+        except Exception as e:
+            ctx = self._log_context()
+            logger.error(f"patient_create_exception | error={str(e)[:100]} | agent_id={ctx['agent_id']}")
+            return False, str(e), None
+
+    @async_retry(max_retries=2, exceptions=(Exception,))
+    async def update_patient_via_api(
+        self,
+        patient_id: str,
+        full_name: Optional[str] = None,
+        phone: Optional[str] = None,
+        email: Optional[str] = None,
+    ) -> Tuple[bool, str]:
+        """
+        Update patient details via backend API.
+        Returns tuple: (success, message)
+        """
+        import time
+        start_time = time.time()
+        
+        backend_url = os.getenv("BACKEND_URL", "http://localhost:8000")
+        api_key = os.getenv("AGENT_API_KEY")
+
+        if backend_url.startswith("http://") and "ngrok" in backend_url:
+            backend_url = backend_url.replace("http://", "https://", 1)
+
+        try:
+            organization_id = self._ensure_organization_id()
+            ctx = self._log_context()
+            
+            payload = {
+                "organization_id": organization_id,
+                "patient_id": patient_id,
+            }
+            if full_name:
+                payload["full_name"] = full_name.strip()
+            if phone:
+                payload["phone"] = normalize_phone_number(phone)
+            if email:
+                payload["email"] = email.lower().strip()
+
+            async with httpx.AsyncClient(follow_redirects=True, timeout=API_TIMEOUT_SECONDS) as client:
+                headers = {"Content-Type": "application/json"}
+                if api_key:
+                    headers["X-API-Key"] = api_key
+                if ctx["call_id"]:
+                    headers["X-Call-ID"] = ctx["call_id"]
+
+                response = await client.patch(
+                    f"{backend_url}/patients/agent/{patient_id}",
+                    json=payload,
+                    headers=headers,
+                )
+
+                duration_ms = (time.time() - start_time) * 1000
+                self.metrics.record_api_call("patients/agent/update", duration_ms, response.status_code == 200)
+
+                if response.status_code == 200:
+                    logger.info(
+                        f"patient_updated_api | patient_id={patient_id} | "
+                        f"latency_ms={duration_ms:.0f} | agent_id={ctx['agent_id']}"
+                    )
+                    return True, "OK"
+                else:
+                    logger.warning(
+                        f"patient_update_api_error | status={response.status_code} | "
+                        f"agent_id={ctx['agent_id']}"
+                    )
+                    return False, response.text[:200]
+
+        except Exception as e:
+            ctx = self._log_context()
+            logger.error(f"patient_update_exception | error={str(e)[:100]} | agent_id={ctx['agent_id']}")
+            return False, str(e)
+
+    # =========================================================================
+    # Provider API methods (no direct Supabase access)
+    # =========================================================================
+
+    @async_retry(max_retries=2, exceptions=(Exception,))
+    async def get_providers_via_api(
+        self,
+        service_type_id: Optional[str] = None,
+    ) -> list:
+        """
+        Get providers for this organization via backend API.
+        Optionally filter by service_type_id.
+        Returns list of provider dicts.
+        """
+        import time
+        start_time = time.time()
+        
+        backend_url = os.getenv("BACKEND_URL", "http://localhost:8000")
+        api_key = os.getenv("AGENT_API_KEY")
+
+        if backend_url.startswith("http://") and "ngrok" in backend_url:
+            backend_url = backend_url.replace("http://", "https://", 1)
+
+        try:
+            organization_id = self._ensure_organization_id()
+            ctx = self._log_context()
+            
+            params = {"organization_id": organization_id}
+            if service_type_id:
+                params["service_type_id"] = service_type_id
+
+            async with httpx.AsyncClient(follow_redirects=True, timeout=API_TIMEOUT_SECONDS) as client:
+                headers = {"Content-Type": "application/json"}
+                if api_key:
+                    headers["X-API-Key"] = api_key
+
+                response = await client.get(
+                    f"{backend_url}/providers/agent",
+                    params=params,
+                    headers=headers,
+                )
+
+                duration_ms = (time.time() - start_time) * 1000
+                self.metrics.record_api_call("providers/agent", duration_ms, response.status_code == 200)
+
+                if response.status_code == 200:
+                    data = response.json()
+                    # Handle both array and wrapped response
+                    providers = data if isinstance(data, list) else data.get("providers", data)
+                    logger.info(
+                        f"providers_loaded | count={len(providers)} | latency_ms={duration_ms:.0f} | "
+                        f"agent_id={ctx['agent_id']}"
+                    )
+                    return providers
+                else:
+                    logger.warning(
+                        f"providers_api_error | status={response.status_code} | agent_id={ctx['agent_id']}"
+                    )
+                    return []
+
+        except Exception as e:
+            ctx = self._log_context()
+            logger.error(f"providers_exception | error={str(e)[:100]} | agent_id={ctx['agent_id']}")
+            return []
+
     async def lookup_service_type_by_name(self, name: str) -> Optional[Dict]:
         """
-        Look up a service type by name for this organization.
+        Look up a service type by name for this organization via backend API.
         Returns service type dict with service_type_id, name, duration_minutes, etc.
         Returns None if not found.
         """
         try:
-            client = self._ensure_client()
-            organization_id = self._ensure_organization_id()
+            # Fetch all service types and find match locally
+            service_types = await self.get_all_service_types()
+            
+            if not service_types:
+                return None
+            
+            name_lower = name.lower().strip()
             
             # Try exact case-insensitive match first
-            response = (
-                client.table("service_types")
-                .select("service_type_id, name, duration_minutes, is_active, requires_consultation, min_notice_hours, preparation_instructions")
-                .eq("organization_id", organization_id)
-                .ilike("name", name)
-                .eq("is_active", True)
-                .limit(1)
-                .execute()
-            )
-            
-            if response.data:
-                return response.data[0]
+            for st in service_types:
+                if st.get("name", "").lower() == name_lower:
+                    return st
             
             # Try partial match if exact match fails
-            response = (
-                client.table("service_types")
-                .select("service_type_id, name, duration_minutes, is_active, requires_consultation, min_notice_hours, preparation_instructions")
-                .eq("organization_id", organization_id)
-                .ilike("name", f"%{name}%")
-                .eq("is_active", True)
-                .limit(1)
-                .execute()
-            )
+            for st in service_types:
+                if name_lower in st.get("name", "").lower():
+                    return st
             
-            return response.data[0] if response.data else None
+            return None
             
         except Exception as e:
-            logger.error(f"Error looking up service type '{name}': {e}")
+            ctx = self._log_context()
+            logger.error(
+                f"service_type_lookup_error | name={name} | error={str(e)[:100]} | "
+                f"agent_id={ctx['agent_id']} | call_id={ctx['call_id']}"
+            )
             return None
 
     async def get_all_service_types(self) -> list:
         """
-        Get all active service types for this organization.
+        Get all active service types for this organization via backend API.
         Returns list of service type dicts.
         """
+        import time
+        start_time = time.time()
+        
+        backend_url = os.getenv("BACKEND_URL", "http://localhost:8000")
+        api_key = os.getenv("AGENT_API_KEY")
+
+        if backend_url.startswith("http://") and "ngrok" in backend_url:
+            backend_url = backend_url.replace("http://", "https://", 1)
+
         try:
-            client = self._ensure_client()
             organization_id = self._ensure_organization_id()
+            ctx = self._log_context()
             
-            response = (
-                client.table("service_types")
-                .select("service_type_id, name, duration_minutes, description, requires_consultation, min_notice_hours, preparation_instructions")
-                .eq("organization_id", organization_id)
-                .eq("is_active", True)
-                .order("display_order", desc=False)
-                .execute()
-            )
-            
-            return response.data or []
+            async with httpx.AsyncClient(follow_redirects=True, timeout=API_TIMEOUT_SECONDS) as client:
+                headers = {"Content-Type": "application/json"}
+                if api_key:
+                    headers["X-API-Key"] = api_key
+
+                response = await client.get(
+                    f"{backend_url}/service-types/agent",
+                    params={"organization_id": organization_id},
+                    headers=headers,
+                )
+
+                duration_ms = (time.time() - start_time) * 1000
+                self.metrics.record_api_call("service-types/agent", duration_ms, response.status_code == 200)
+
+                if response.status_code == 200:
+                    data = response.json()
+                    # Handle both array response and wrapped response
+                    service_types = data if isinstance(data, list) else data.get("service_types", data)
+                    logger.info(
+                        f"service_types_loaded | count={len(service_types)} | latency_ms={duration_ms:.0f} | "
+                        f"agent_id={ctx['agent_id']}"
+                    )
+                    return service_types
+                else:
+                    logger.warning(
+                        f"service_types_api_error | status={response.status_code} | "
+                        f"agent_id={ctx['agent_id']}"
+                    )
+                    return []
             
         except Exception as e:
-            logger.error(f"Error fetching service types: {e}")
+            ctx = self._log_context()
+            logger.error(f"service_types_exception | error={str(e)[:100]} | agent_id={ctx['agent_id']}")
             return []
 
     @async_retry(max_retries=2, exceptions=(Exception,))
@@ -715,6 +979,7 @@ class DatabaseHelper:
         """
         import time
         start_time = time.time()
+        ctx = self._log_context()
         
         # Validate service_type is provided (required for duration-aware availability)
         if not service_type or not service_type.strip():
@@ -752,6 +1017,9 @@ class DatabaseHelper:
                 headers = {"Content-Type": "application/json"}
                 if api_key:
                     headers["X-API-Key"] = api_key
+                # Add correlation ID for request tracing
+                if self._call_id:
+                    headers["X-Call-ID"] = self._call_id
 
                 response = await client.post(
                     f"{backend_url}/providers/agent/available-slots",
@@ -762,6 +1030,12 @@ class DatabaseHelper:
                 # Record metrics
                 duration_ms = (time.time() - start_time) * 1000
                 self.metrics.record_api_call("available-slots", duration_ms, response.status_code == 200)
+                
+                logger.info(
+                    f"availability_check | date={date_str} | service={service_type} | "
+                    f"status={response.status_code} | latency_ms={duration_ms:.0f} | "
+                    f"agent_id={ctx['agent_id']} | call_id={ctx['call_id']}"
+                )
 
                 if response.status_code == 200:
                     result = response.json()
@@ -782,30 +1056,211 @@ class DatabaseHelper:
                         return result.get("message", "I found some available slots. Which time would you prefer?")
 
                 elif response.status_code == 422:
-                    logger.warning(f"Invalid request to available-slots API: {response.text[:200]}")
+                    logger.warning(
+                        f"availability_validation_error | status=422 | error={response.text[:100]} | "
+                        f"agent_id={ctx['agent_id']} | call_id={ctx['call_id']}"
+                    )
                     return "I didn't quite catch that. Could you tell me the date and type of appointment you're looking for?"
                 else:
-                    logger.error(f"Backend API error {response.status_code}: {response.text[:200]}")
+                    logger.error(
+                        f"availability_api_error | status={response.status_code} | error={response.text[:100]} | "
+                        f"agent_id={ctx['agent_id']} | call_id={ctx['call_id']}"
+                    )
                     return "I'm having trouble checking our schedule right now. Would you like me to transfer you to someone who can help?"
 
         except httpx.TimeoutException:
             duration_ms = (time.time() - start_time) * 1000
             self.metrics.record_api_call("available-slots", duration_ms, success=False)
-            logger.error("Timeout calling available-slots API")
+            logger.error(
+                f"availability_timeout | latency_ms={duration_ms:.0f} | "
+                f"agent_id={ctx['agent_id']} | call_id={ctx['call_id']}"
+            )
             return "I'm having trouble connecting to our scheduling system. Please try again in a moment, or I can transfer you."
         except Exception as e:
             duration_ms = (time.time() - start_time) * 1000
             self.metrics.record_api_call("available-slots", duration_ms, success=False)
-            logger.error(f"Error finding available slots: {e}", exc_info=True)
+            logger.error(
+                f"availability_exception | error={str(e)[:100]} | "
+                f"agent_id={ctx['agent_id']} | call_id={ctx['call_id']}"
+            )
             return "I'm having technical difficulties checking availability. Would you like me to transfer you to the front desk?"
 
+    def _generate_idempotency_key(
+        self,
+        patient_id: str,
+        provider_id: str,
+        appointment_date: str,
+        appointment_time: str,
+        service_type_id: str,
+    ) -> str:
+        """
+        Generate idempotency key to prevent duplicate bookings on retry.
+        Hash of (org_id, patient_id, provider_id, date, time, service_type_id, call_id)
+        """
+        import hashlib
+        org_id = self.organization_id or ""
+        call_id = self._call_id or ""
+        key_data = f"{org_id}:{patient_id}:{provider_id}:{appointment_date}:{appointment_time}:{service_type_id}:{call_id}"
+        return hashlib.sha256(key_data.encode()).hexdigest()[:32]
+
+    def _log_context(self) -> Dict[str, str]:
+        """Return standard context for structured logging."""
+        return {
+            "agent_id": self.agent_id,
+            "organization_id": self.organization_id or "",
+            "call_id": self._call_id or "",
+        }
+
     @async_retry(max_retries=2, exceptions=(Exception,))
+    async def create_appointment_via_api(
+        self,
+        patient_id: str,
+        provider_id: str,
+        appointment_date: str,
+        appointment_time: str,
+        service_type_id: str,
+        send_sms: bool = True,
+        send_email: bool = True,
+    ) -> Tuple[bool, str, Optional[Dict]]:
+        """
+        Create appointment via backend API.
+        Backend handles: appointment creation, provider schedule blocking, SMS/email notifications.
+        
+        Uses internal organization_id and agent_id for consistency.
+        Generates idempotency key to prevent duplicate bookings on retry.
+        
+        Returns:
+            Tuple of (success, error_message, api_response_data)
+        """
+        import time
+        start_time = time.time()
+
+        # Use internal organization_id (prevents drift/mismatches)
+        organization_id = self._ensure_organization_id()
+        ctx = self._log_context()
+
+        backend_url = os.getenv("BACKEND_URL", "http://localhost:8000")
+        api_key = os.getenv("AGENT_API_KEY")
+
+        # Auto-convert HTTP to HTTPS for ngrok URLs
+        if backend_url.startswith("http://") and "ngrok" in backend_url:
+            backend_url = backend_url.replace("http://", "https://", 1)
+
+        # Generate idempotency key to prevent duplicate bookings on retry
+        idempotency_key = self._generate_idempotency_key(
+            patient_id, provider_id, appointment_date, appointment_time, service_type_id
+        )
+
+        payload = {
+            "organization_id": organization_id,
+            "patient_id": patient_id,
+            "provider_id": provider_id,
+            "appointment_date": appointment_date,
+            "appointment_time": appointment_time,
+            "service_type_id": service_type_id,
+            "agent_id": self.agent_id,
+            "send_sms": send_sms,
+            "send_email": send_email,
+        }
+        # Add call_id if available (links appointment to call)
+        if self._call_id:
+            payload["call_id"] = self._call_id
+
+        try:
+            async with httpx.AsyncClient(follow_redirects=True, timeout=API_TIMEOUT_SECONDS) as client:
+                headers = {
+                    "Content-Type": "application/json",
+                    "Idempotency-Key": idempotency_key,
+                }
+                if api_key:
+                    headers["X-API-Key"] = api_key
+
+                resp = await client.post(
+                    f"{backend_url}/appointments/agent",
+                    json=payload,
+                    headers=headers,
+                )
+
+                duration_ms = (time.time() - start_time) * 1000
+                self.metrics.record_api_call("appointments/agent", duration_ms, resp.status_code in (200, 201))
+
+                if resp.status_code in (200, 201):
+                    data = resp.json()
+                    appt_id = data.get('appointment', {}).get('appointment_id')
+                    logger.info(
+                        f"appointment_created | appt_id={appt_id} | latency_ms={duration_ms:.0f} | "
+                        f"agent_id={ctx['agent_id']} | org_id={ctx['organization_id']} | call_id={ctx['call_id']}"
+                    )
+                    return True, "OK", data
+
+                # Handle specific error codes with structured logging
+                if resp.status_code == 409:
+                    logger.warning(
+                        f"appointment_conflict | status=409 | agent_id={ctx['agent_id']} | "
+                        f"org_id={ctx['organization_id']} | call_id={ctx['call_id']}"
+                    )
+                    return False, "slot_already_booked", None
+
+                if resp.status_code == 401:
+                    logger.error(
+                        f"appointment_auth_error | status=401 | agent_id={ctx['agent_id']} | "
+                        f"org_id={ctx['organization_id']}"
+                    )
+                    return False, "invalid_api_key", None
+
+                if resp.status_code == 422:
+                    # Validation error - extract details for user-friendly message
+                    error_body = resp.text[:300] if hasattr(resp, 'text') else "Validation error"
+                    logger.warning(
+                        f"appointment_validation_error | status=422 | error={error_body[:100]} | "
+                        f"agent_id={ctx['agent_id']} | call_id={ctx['call_id']}"
+                    )
+                    # Parse common validation errors
+                    if "service" in error_body.lower():
+                        return False, "invalid_service", None
+                    if "time" in error_body.lower() or "date" in error_body.lower():
+                        return False, "invalid_datetime", None
+                    if "patient" in error_body.lower():
+                        return False, "invalid_patient", None
+                    if "provider" in error_body.lower():
+                        return False, "invalid_provider", None
+                    return False, "validation_error", None
+
+                if resp.status_code == 400:
+                    error_body = resp.text[:200] if hasattr(resp, 'text') else "Bad request"
+                    logger.warning(
+                        f"appointment_bad_request | status=400 | error={error_body[:100]} | "
+                        f"agent_id={ctx['agent_id']} | call_id={ctx['call_id']}"
+                    )
+                    return False, "bad_request", None
+
+                logger.error(
+                    f"appointment_unexpected_error | status={resp.status_code} | "
+                    f"agent_id={ctx['agent_id']} | call_id={ctx['call_id']}"
+                )
+                return False, "unexpected_error", None
+
+        except httpx.TimeoutException:
+            duration_ms = (time.time() - start_time) * 1000
+            self.metrics.record_api_call("appointments/agent", duration_ms, success=False)
+            logger.error(
+                f"appointment_timeout | latency_ms={duration_ms:.0f} | "
+                f"agent_id={ctx['agent_id']} | call_id={ctx['call_id']}"
+            )
+            return False, "timeout", None
+        except Exception as e:
+            logger.error(
+                f"appointment_exception | error={str(e)[:100]} | "
+                f"agent_id={ctx['agent_id']} | call_id={ctx['call_id']}"
+            )
+            return False, f"exception: {str(e)}", None
+
+    # NOTE: No @async_retry here - create_appointment_via_api() has its own retry logic
+    # Retrying at this level would cause "retry squared" behavior and duplicate patient writes
     async def create_appointment(
         self, patient_info: Dict[str, str], time_slot: str, caller_phone: Optional[str] = None
     ) -> Tuple[bool, str]:
         try:
-            client = self._ensure_client()
-
             # Parse time_slot - LLM should send "YYYY-MM-DD HH:MM:SS"
             try:
                 # Split by space: "2026-01-15 14:30:00" → ["2026-01-15", "14:30:00"]
@@ -853,184 +1308,227 @@ class DatabaseHelper:
             if not full_name:
                 return (False, "I need your full name to complete the booking. What's your name?")
 
-            organization_id = self._ensure_organization_id()
+            ctx = self._log_context()
 
             # Get phone and email from patient_info (may be provided by agent after asking)
             phone_raw = patient_info.get("phone", "").strip() or caller_phone
-            email = patient_info.get("email", "").strip()
+            email = patient_info.get("email", "").strip().lower() if patient_info.get("email") else ""
             
             # Normalize phone number (add +1 if missing US country code)
             phone = normalize_phone_number(phone_raw) if phone_raw else None
 
-            existing_patient_response = (
-                client.table("patients")
-                .select("patient_id, phone, email")
-                .eq("organization_id", organization_id)
-                .eq("full_name", full_name)
-                .eq("date_of_birth", dob.isoformat())
-                .execute()
-            )
+            # Patient lookup via backend API with safe priority order:
+            # API handles: phone → email → name+DOB priority matching
+            patient_id = None
+            existing_patient = None
 
-            if existing_patient_response.data:
-                patient_id = existing_patient_response.data[0]["patient_id"]
-                # Update phone/email if provided and different
-                update_data = {}
-                if phone and phone != existing_patient_response.data[0].get("phone"):
-                    # Normalize phone number before storing
-                    update_data["phone"] = normalize_phone_number(phone) if phone else phone
-                if email and email != existing_patient_response.data[0].get("email"):
-                    update_data["email"] = email
+            # Priority 1: Phone match (normalized)
+            if phone:
+                lookup_result = await self.lookup_patient_via_api(phone=phone)
+                if lookup_result.get("found") and not lookup_result.get("multiple"):
+                    existing_patient = lookup_result.get("patient")
+                    patient_id = existing_patient.get("patient_id") if existing_patient else None
+                    if patient_id:
+                        logger.info(
+                            f"patient_found_by_phone | patient_id={patient_id} | "
+                            f"agent_id={ctx['agent_id']} | call_id={ctx['call_id']}"
+                        )
+
+            # Priority 2: Email match (if no phone match)
+            if not patient_id and email:
+                lookup_result = await self.lookup_patient_via_api(email=email)
+                if lookup_result.get("found") and not lookup_result.get("multiple"):
+                    existing_patient = lookup_result.get("patient")
+                    patient_id = existing_patient.get("patient_id") if existing_patient else None
+                    if patient_id:
+                        logger.info(
+                            f"patient_found_by_email | patient_id={patient_id} | "
+                            f"agent_id={ctx['agent_id']} | call_id={ctx['call_id']}"
+                        )
+
+            # Priority 3: Name + DOB match (fallback)
+            if not patient_id:
+                lookup_result = await self.lookup_patient_via_api(name=full_name, dob=dob.isoformat())
+                if lookup_result.get("found") and not lookup_result.get("multiple"):
+                    existing_patient = lookup_result.get("patient")
+                    patient_id = existing_patient.get("patient_id") if existing_patient else None
+                    if patient_id:
+                        logger.info(
+                            f"patient_found_by_name_dob | patient_id={patient_id} | "
+                            f"agent_id={ctx['agent_id']} | call_id={ctx['call_id']}"
+                        )
+
+            if existing_patient and patient_id:
+                # Update phone/email if provided and different (via API)
+                update_needed = False
+                update_full_name = None
+                update_phone = None
+                update_email = None
                 
-                if update_data:
-                    client.table("patients").update(update_data).eq("patient_id", patient_id).execute()
+                if phone and phone != existing_patient.get("phone"):
+                    update_phone = phone
+                    update_needed = True
+                if email and email.lower() != (existing_patient.get("email") or "").lower():
+                    update_email = email
+                    update_needed = True
+                # Update name if it's more complete (e.g., "Sarah" → "Sarah Johnson")
+                if full_name and len(full_name) > len(existing_patient.get("full_name", "")):
+                    update_full_name = full_name
+                    update_needed = True
+                
+                if update_needed:
+                    await self.update_patient_via_api(
+                        patient_id=patient_id,
+                        full_name=update_full_name,
+                        phone=update_phone,
+                        email=update_email,
+                    )
             else:
-                # Create new patient with phone/email
-                patient_data = {
-                    "organization_id": organization_id,
-                    "full_name": full_name,
-                    "date_of_birth": dob.isoformat(),
-                }
-                if phone:
-                    # Normalize phone number before storing (add +1 if missing US country code)
-                    patient_data["phone"] = normalize_phone_number(phone)
-                if email:
-                    patient_data["email"] = email
-                
-                new_patient_response = (
-                    client.table("patients")
-                    .insert(patient_data)
-                    .execute()
+                # Create new patient via backend API
+                success, msg, patient_data = await self.create_patient_via_api(
+                    full_name=full_name,
+                    dob=dob.isoformat(),
+                    phone=phone,
+                    email=email,
                 )
-                if not new_patient_response.data:
+                if not success:
+                    if msg == "duplicate_patient":
+                        # Race condition - try lookup again
+                        lookup_result = await self.lookup_patient_via_api(phone=phone, email=email, name=full_name, dob=dob.isoformat())
+                        if lookup_result.get("found"):
+                            patient_data = lookup_result.get("patient")
+                            patient_id = patient_data.get("patient_id") if patient_data else None
+                        if not patient_id:
+                            return (False, "There was an issue finding your patient record. Please try again.")
+                    else:
+                        return (False, "Failed to create patient record. Please try again.")
+                else:
+                    patient_id = patient_data.get("patient_id") if patient_data else None
+                
+                if not patient_id:
                     return (False, "Failed to create patient record. Please try again.")
-                patient_id = new_patient_response.data[0]["patient_id"]
+                    
+                logger.info(
+                    f"patient_created | patient_id={patient_id} | "
+                    f"agent_id={ctx['agent_id']} | call_id={ctx['call_id']}"
+                )
 
             # Get service type details (ID, duration, constraints)
             service_type_pref = patient_info.get("service_type", "general")
             provider_id_pref = patient_info.get("provider_id")
             provider_id = None
             
-            # Look up service type to get ID and duration
+            # Look up service type to get ID and duration (via API)
             service_type_data = await self.lookup_service_type_by_name(service_type_pref)
             if not service_type_data:
                 return (False, f"I'm sorry, we don't offer {service_type_pref} appointments. Would you like to hear what services we provide?")
             
             service_type_id = service_type_data["service_type_id"]
             service_type_name = service_type_data.get("name", service_type_pref)
-            duration_minutes = service_type_data.get("duration_minutes", DEFAULT_APPOINTMENT_DURATION_MINUTES)
+            # Note: duration_minutes is handled by the backend when creating the appointment
             
             # Check min_notice_hours constraint if applicable
             min_notice = service_type_data.get("min_notice_hours", 0)
             if min_notice and min_notice > 0:
                 org_timezone = self.organization_timezone or "UTC"
                 tz = ZoneInfo(org_timezone)
-                now = datetime.now(tz)
-                appointment_datetime_check = datetime.strptime(f"{appointment_date_str} {appointment_time_str}", "%Y-%m-%d %H:%M:%S")
-                appointment_datetime_tz = appointment_datetime_check.replace(tzinfo=tz)
-                hours_until = (appointment_datetime_tz - now).total_seconds() / 3600
+                
+                # Get current time in organization's timezone
+                now_local = datetime.now(tz)
+                
+                # Parse appointment datetime (input is assumed to be in org's local time)
+                # Create timezone-aware datetime properly by parsing then localizing
+                appointment_naive = datetime.strptime(
+                    f"{appointment_date_str} {appointment_time_str}", 
+                    "%Y-%m-%d %H:%M:%S"
+                )
+                # Localize the naive datetime to the org's timezone
+                # This treats the input as local time (which is correct for user input)
+                appointment_local = appointment_naive.replace(tzinfo=tz)
+                
+                # Calculate hours until appointment (both datetimes are now tz-aware)
+                time_until = appointment_local - now_local
+                hours_until = time_until.total_seconds() / 3600
+                
                 if hours_until < min_notice:
+                    logger.info(
+                        f"min_notice_rejected | hours_until={hours_until:.1f} | min_notice={min_notice} | "
+                        f"agent_id={ctx['agent_id']} | call_id={ctx['call_id']}"
+                    )
                     return (False, f"This service requires at least {min_notice} hours advance notice. Please choose a later time or a different day.")
+            
+            # Get providers via backend API
+            providers = await self.get_providers_via_api(service_type_id=service_type_id)
             
             if provider_id_pref:
                 # Verify provider exists and offers the service
-                provider_check = (
-                    client.table("providers")
-                    .select("provider_id")
-                    .eq("organization_id", organization_id)
-                    .eq("provider_id", provider_id_pref)
-                    .contains("service_type_ids", [service_type_id])
-                    .execute()
-                )
-                if provider_check.data:
-                    provider_id = provider_id_pref
+                for p in providers:
+                    if p.get("provider_id") == provider_id_pref:
+                        provider_id = provider_id_pref
+                        break
             
             if not provider_id:
-                # Find first available provider offering the service
-                providers_response = (
-                    client.table("providers")
-                    .select("provider_id")
-                    .eq("organization_id", organization_id)
-                    .contains("service_type_ids", [service_type_id])
-                    .limit(1)
-                    .execute()
-                )
-                if not providers_response.data:
+                # Use first available provider offering the service
+                if not providers:
                     return (False, f"No providers available for {service_type_name}. Please contact the office directly.")
-                provider_id = providers_response.data[0]["provider_id"]
+                provider_id = providers[0].get("provider_id")
 
-            existing_appt_response = (
-                client.table("appointments")
-                .select("appointment_id")
-                .eq("organization_id", organization_id)
-                .eq("provider_id", provider_id)
-                .eq("appointment_date", appointment_date_str)
-                .eq("appointment_time", appointment_time_str)
-                .eq("status", "scheduled")
-                .execute()
+            # Create appointment via backend API
+            # Backend handles: appointment creation, provider schedule blocking, SMS/email notifications
+            # Note: organization_id, agent_id, and call_id are fetched internally for consistency
+            success, err_code, api_result = await self.create_appointment_via_api(
+                patient_id=patient_id,
+                provider_id=provider_id,
+                appointment_date=appointment_date_str,
+                appointment_time=appointment_time_str,
+                service_type_id=service_type_id,
+                send_sms=True,
+                send_email=True,
             )
-            if existing_appt_response.data:
-                return (False, "I apologize, that time slot was just taken. Please choose another time.")
 
-            # The unique constraint on (provider_id, appointment_date, appointment_time)
-            # will prevent double-booking if two calls happen simultaneously
-            try:
-                appointment_response = (
-                    client.table("appointments")
-                    .insert(
-                        {
-                            "organization_id": organization_id,
-                            "agent_id": self.agent_id,
-                            "patient_id": patient_id,
-                            "provider_id": provider_id,
-                            "appointment_date": appointment_date_str,
-                            "appointment_time": appointment_time_str,
-                            "service_type_id": service_type_id,
-                            "status": "scheduled",
-                        }
-                    )
-                    .execute()
+            if not success:
+                # Map standardized error codes to user-friendly messages
+                error_messages = {
+                    "slot_already_booked": "I apologize, that time slot was just taken. Please choose another time.",
+                    "invalid_api_key": "I'm having trouble with our booking system. Would you like me to transfer you to the front desk?",
+                    "timeout": "Our booking system is taking a bit longer than usual. Would you like to try again, or should I transfer you?",
+                    "invalid_service": "That service isn't available. Would you like to hear what services we offer?",
+                    "invalid_datetime": "There's an issue with that date or time. Could you confirm when you'd like to come in?",
+                    "invalid_patient": "I couldn't find your patient record. Could you confirm your name and date of birth?",
+                    "invalid_provider": "That provider isn't available for this service. Would you like me to find another available provider?",
+                    "validation_error": "I'm missing some information. Could you confirm your details again?",
+                    "bad_request": "Something went wrong with the booking. Would you like to try again?",
+                }
+                user_message = error_messages.get(
+                    err_code, 
+                    "I'm sorry — I couldn't complete the booking right now. Would you like to try another time, or should I transfer you?"
                 )
-                if not appointment_response.data:
-                    return (False, "Failed to create appointment. Please try again.")
-            except Exception as insert_error:
-                # Check if this is a unique constraint violation (race condition)
-                error_str = str(insert_error).lower()
-                if "unique" in error_str or "duplicate" in error_str or "constraint" in error_str:
-                    logger.warning("Race condition detected: slot was taken between check and insert")
-                    return (False, "I apologize, that time slot was just taken by another caller. Please choose another time.")
-                # Re-raise if it's a different error
-                raise
+                return (False, user_message)
 
             logger.info(
                 f"Successfully created appointment for {full_name} on {appointment_date_str} at {appointment_time_str}"
             )
 
-            # Block out the provider's schedule for the appointment duration
-            try:
-                appointment_time_obj = datetime.strptime(appointment_time_str, "%H:%M:%S").time()
-                appointment_datetime = datetime.combine(
-                    datetime.strptime(appointment_date_str, "%Y-%m-%d").date(),
-                    appointment_time_obj
-                )
-                # Use dynamic duration from service type
-                end_datetime = appointment_datetime + timedelta(minutes=duration_minutes)
-                end_time_obj = end_datetime.time()
+            # Format confirmation message using API response
+            # appointment data available in api_result["appointment"] if needed for logging
+            notifications = (api_result or {}).get("notifications", {})
 
-                # Create blocked schedule entry
-                client.table("provider_schedules").insert({
-                    "provider_id": provider_id,
-                    "organization_id": organization_id,
-                    "schedule_date": appointment_date_str,
-                    "start_time": appointment_time_str,
-                    "end_time": end_time_obj.strftime("%H:%M:%S"),
-                    "is_blocked": True,
-                    "reason": f"Appointment: {service_type_name}",
-                }).execute()
-                logger.info("Created provider schedule block for appointment")
-            except Exception as schedule_error:
-                # Log error but don't fail the appointment creation
-                logger.warning(f"Failed to create provider schedule block: {schedule_error}")
-                # Continue - appointment is still created successfully
+            # Check notification status
+            sms_info = notifications.get("sms", {})
+            email_info = notifications.get("email", {})
+            sms_sent = sms_info.get("sent", False) and sms_info.get("success", False)
+            email_sent = email_info.get("sent", False) and email_info.get("success", False)
+
+            # Build notification status note (keep it natural for voice)
+            notify_note = ""
+            if not sms_sent and not email_sent:
+                notify_note = " I wasn't able to send a confirmation message, but your appointment is booked."
+            elif sms_sent and not email_sent:
+                notify_note = " I've sent you a text confirmation."
+            elif not sms_sent and email_sent:
+                notify_note = " I've sent you an email confirmation."
+            else:
+                notify_note = " I've sent you a text and email confirmation."
 
             formatted_date = datetime.strptime(appointment_date_str, "%Y-%m-%d").strftime(
                 "%A, %B %d"
@@ -1041,69 +1539,89 @@ class DatabaseHelper:
 
             return (
                 True,
-                f"Appointment confirmed for {formatted_date} at {formatted_time}. We'll send you a confirmation reminder. Is there anything else I can help you with?",
+                f"You're all set! Your appointment is confirmed for {formatted_date} at {formatted_time}.{notify_note} Is there anything else I can help you with?",
             )
 
         except Exception as e:
-            logger.error(f"Error creating appointment for {self.agent_id}: {e}")
+            ctx = self._log_context()
+            logger.error(
+                f"create_appointment_exception | error={str(e)[:100]} | "
+                f"agent_id={ctx['agent_id']} | org_id={ctx['organization_id']} | call_id={ctx['call_id']}"
+            )
             return (
                 False,
                 "I'm sorry, I encountered an error while booking your appointment. Please try again or call the office directly.",
             )
 
     async def lookup_policy(self, topic: str) -> str:
+        """Search knowledge base for policy/FAQ information via backend API."""
+        import time
+        start_time = time.time()
+        
+        backend_url = os.getenv("BACKEND_URL", "http://localhost:8000")
+        api_key = os.getenv("AGENT_API_KEY")
+
+        if backend_url.startswith("http://") and "ngrok" in backend_url:
+            backend_url = backend_url.replace("http://", "https://", 1)
+
         try:
-            client = self._ensure_client()
             organization_id = self._ensure_organization_id()
+            ctx = self._log_context()
 
-            knowledge_response = (
-                client.table("knowledge_base")
-                .select("content, topic")
-                .eq("organization_id", organization_id)
-                .limit(50)
-                .execute()
-            )
+            payload = {
+                "organization_id": organization_id,
+                "query": topic,
+                "limit": 5,
+            }
 
-            if not knowledge_response.data:
-                return "I don't have specific information about that topic in our knowledge base. Would you like to speak with a staff member?"
+            async with httpx.AsyncClient(follow_redirects=True, timeout=API_TIMEOUT_SECONDS) as client:
+                headers = {"Content-Type": "application/json"}
+                if api_key:
+                    headers["X-API-Key"] = api_key
 
-            topic_lower = topic.lower()
-            matches = []
+                response = await client.post(
+                    f"{backend_url}/knowledge-base/agent/search",
+                    json=payload,
+                    headers=headers,
+                )
 
-            for doc in knowledge_response.data:
-                content_lower = doc["content"].lower()
-                topic_match = (doc.get("topic") or "").lower()
+                duration_ms = (time.time() - start_time) * 1000
+                self.metrics.record_api_call("knowledge-base/agent/search", duration_ms, response.status_code == 200)
 
-                score = 0
-                if topic_lower in content_lower:
-                    score += 10
-                if topic_lower in topic_match:
-                    score += 5
-                for keyword in topic_lower.split():
-                    if keyword in content_lower:
-                        score += 1
+                if response.status_code == 200:
+                    data = response.json()
+                    results = data.get("results", [])
+                    
+                    logger.info(
+                        f"knowledge_search | topic={topic[:50]} | results={len(results)} | "
+                        f"latency_ms={duration_ms:.0f} | agent_id={ctx['agent_id']}"
+                    )
 
-                if score > 0:
-                    matches.append((score, doc["content"]))
+                    if not results:
+                        return "I don't have specific information about that topic. Would you like to speak with a staff member who can help?"
 
-            if not matches:
-                return "I don't have specific information about that topic. Would you like to speak with a staff member who can help?"
-
-            matches.sort(reverse=True, key=lambda x: x[0])
-            return matches[0][1]
+                    # Return the most relevant result
+                    best_match = results[0]
+                    return best_match.get("content", "No content available.")
+                else:
+                    logger.warning(
+                        f"knowledge_search_api_error | status={response.status_code} | "
+                        f"agent_id={ctx['agent_id']}"
+                    )
+                    return "I'm having trouble looking up that information right now. Would you like to speak with a staff member?"
 
         except Exception as e:
-            logger.error(f"Error in lookup_policy for {self.agent_id}, topic '{topic}': {e}")
+            ctx = self._log_context()
+            logger.error(f"knowledge_search_exception | error={str(e)[:100]} | agent_id={ctx['agent_id']}")
             return "I'm sorry, I encountered an error while looking up that information. Please try again or contact the office directly."
 
     async def get_providers(self, service_type: Optional[str] = None) -> str:
         """
-        Get list of providers and their services.
+        Get list of providers and their services via backend API.
         If service_type is provided, filter providers that offer that service.
         """
         try:
-            client = self._ensure_client()
-            organization_id = self._ensure_organization_id()
+            ctx = self._log_context()
 
             # Look up service type ID if filtering
             service_type_id = None
@@ -1114,18 +1632,10 @@ class DatabaseHelper:
                 else:
                     return f"I'm sorry, we don't offer {service_type} at this time. Would you like to hear what services we do offer?"
 
-            query = (
-                client.table("providers")
-                .select("name, service_type_ids, working_hours")
-                .eq("organization_id", organization_id)
-            )
+            # Get providers via backend API
+            providers_data = await self.get_providers_via_api(service_type_id=service_type_id)
             
-            if service_type_id:
-                query = query.contains("service_type_ids", [service_type_id])
-            
-            response = query.execute()
-            
-            if not response.data:
+            if not providers_data:
                 if service_type:
                     return f"I'm sorry, we don't have any providers offering {service_type} at this time."
                 return "I'm sorry, we don't have any providers available at this time."
@@ -1137,7 +1647,7 @@ class DatabaseHelper:
             providers_list = []
             all_services = set()
             
-            for provider in response.data:
+            for provider in providers_data:
                 name = provider.get("name", "Unknown")
                 working_hours = provider.get("working_hours", {})
                 
@@ -1182,7 +1692,8 @@ class DatabaseHelper:
             return result
 
         except Exception as e:
-            logger.error(f"Error getting providers for {self.agent_id}: {e}")
+            ctx = self._log_context()
+            logger.error(f"get_providers_exception | error={str(e)[:100]} | agent_id={ctx['agent_id']}")
             return "I'm sorry, I'm having trouble accessing provider information right now. Please try again in a moment."
 
     async def lookup_patient(
@@ -1193,57 +1704,49 @@ class DatabaseHelper:
         dob: Optional[str] = None
     ) -> str:
         """
-        Look up a patient by name, phone, email, or date of birth.
+        Look up a patient by name, phone, email, or date of birth via backend API.
         Uses organization_id for scoping. Returns patient info if found.
         """
         try:
-            client = self._ensure_client()
-            organization_id = self._ensure_organization_id()
-
-            query = client.table("patients").select("*").eq("organization_id", organization_id)
+            ctx = self._log_context()
             
-            # Build query with available criteria
-            if name:
-                # Use case-insensitive partial match
-                query = query.ilike("full_name", f"%{name}%")
-            if phone:
-                # Normalize phone number before searching
-                phone_normalized = normalize_phone_number(phone)
-                query = query.eq("phone", phone_normalized)
-            if email:
-                query = query.eq("email", email)
+            # Parse DOB if provided
+            dob_iso = None
             if dob:
                 try:
                     dob_date = datetime.strptime(dob, "%Y-%m-%d").date()
-                    query = query.eq("date_of_birth", dob_date.isoformat())
+                    dob_iso = dob_date.isoformat()
                 except ValueError:
                     try:
                         dob_date = date_parser.parse(dob, fuzzy=True).date()
-                        query = query.eq("date_of_birth", dob_date.isoformat())
+                        dob_iso = dob_date.isoformat()
                     except Exception:
                         pass
             
-            response = query.execute()
+            # Call backend API for patient lookup
+            lookup_result = await self.lookup_patient_via_api(
+                phone=phone,
+                email=email,
+                name=name,
+                dob=dob_iso,
+            )
             
-            if not response.data:
+            if not lookup_result.get("found"):
                 return "I couldn't find a patient record matching that information. Would you like to create a new patient record?"
             
-            if len(response.data) > 1:
-                # Multiple matches - return summary
-                names = [p.get("full_name", "Unknown") for p in response.data]
-                names_text = ", ".join(names[:3])
-                if len(names) > 3:
-                    names_text += f" and {len(names) - 3} more"
-                return f"I found {len(response.data)} patients matching that information: {names_text}. Could you provide more details to narrow it down, such as your full name and date of birth?"
+            if lookup_result.get("multiple"):
+                count = lookup_result.get("count", 0)
+                message = lookup_result.get("message", "")
+                return message if message else f"I found {count} patients matching that information. Could you provide more details to narrow it down, such as your full name and date of birth?"
             
             # Single match found
-            patient = response.data[0]
-            name = patient.get("full_name", "Unknown")
+            patient = lookup_result.get("patient", {})
+            patient_name = patient.get("full_name", "Unknown")
             dob_str = patient.get("date_of_birth", "")
             phone_str = patient.get("phone", "")
             email_str = patient.get("email", "")
             
-            result = f"I found your patient record. Name: {name}"
+            result = f"I found your patient record. Name: {patient_name}"
             if dob_str:
                 try:
                     dob_date = datetime.fromisoformat(dob_str).date() if isinstance(dob_str, str) else dob_str
@@ -1259,7 +1762,8 @@ class DatabaseHelper:
             return result
 
         except Exception as e:
-            logger.error(f"Error looking up patient for {self.agent_id}: {e}")
+            ctx = self._log_context()
+            logger.error(f"lookup_patient_exception | error={str(e)[:100]} | agent_id={ctx['agent_id']}")
             return "I'm sorry, I'm having trouble looking up patient information right now. Please try again in a moment."
 
     async def lookup_appointments(
@@ -1270,124 +1774,116 @@ class DatabaseHelper:
         include_past: bool = False
     ) -> str:
         """
-        Look up appointments for a patient.
+        Look up appointments for a patient via backend API.
         Can search by patient_id, name, or phone.
         By default, only returns future/current appointments.
         """
+        import time
+        start_time = time.time()
+        
+        backend_url = os.getenv("BACKEND_URL", "http://localhost:8000")
+        api_key = os.getenv("AGENT_API_KEY")
+
+        if backend_url.startswith("http://") and "ngrok" in backend_url:
+            backend_url = backend_url.replace("http://", "https://", 1)
+
         try:
-            client = self._ensure_client()
             organization_id = self._ensure_organization_id()
+            ctx = self._log_context()
             
-            # First, find patient if not provided
-            if not patient_id:
-                patient_query = client.table("patients").select("patient_id").eq("organization_id", organization_id)
-                
-                if name:
-                    patient_query = patient_query.ilike("full_name", f"%{name}%")
-                if phone:
-                    patient_query = patient_query.eq("phone", phone)
-                
-                patient_response = patient_query.execute()
-                
-                if not patient_response.data:
-                    return "I couldn't find a patient record. Please provide your name and date of birth to look up your appointments."
-                
-                if len(patient_response.data) > 1:
-                    return "I found multiple patients matching that information. Could you provide more details, such as your full name and date of birth?"
-                
-                patient_id = patient_response.data[0]["patient_id"]
-            
-            # Now look up appointments
-            today = datetime.now().date()
-            
-            query = (
-                client.table("appointments")
-                .select("appointment_id, appointment_date, appointment_time, service_type_id, status, provider_id")
-                .eq("organization_id", organization_id)
-                .eq("patient_id", patient_id)
-                .eq("status", "scheduled")
-            )
-            
-            if not include_past:
-                query = query.gte("appointment_date", today.isoformat())
-            
-            response = query.order("appointment_date", desc=False).order("appointment_time", desc=False).execute()
-            
-            if not response.data:
-                return "You don't have any upcoming scheduled appointments."
-            
-            # Get provider names
-            provider_ids = [apt.get("provider_id") for apt in response.data if apt.get("provider_id")]
-            providers_map = {}
-            if provider_ids:
-                providers_response = (
-                    client.table("providers")
-                    .select("provider_id, name")
-                    .eq("organization_id", organization_id)
-                    .in_("provider_id", provider_ids)
-                    .execute()
+            payload = {
+                "organization_id": organization_id,
+                "include_past": include_past,
+                "limit": 10,
+            }
+            if patient_id:
+                payload["patient_id"] = patient_id
+            if phone:
+                payload["phone"] = normalize_phone_number(phone)
+            if name:
+                payload["name"] = name
+
+            async with httpx.AsyncClient(follow_redirects=True, timeout=API_TIMEOUT_SECONDS) as client:
+                headers = {"Content-Type": "application/json"}
+                if api_key:
+                    headers["X-API-Key"] = api_key
+
+                response = await client.post(
+                    f"{backend_url}/appointments/agent/lookup",
+                    json=payload,
+                    headers=headers,
                 )
-                providers_map = {p["provider_id"]: p.get("name", "Unknown Provider") for p in providers_response.data}
-            
-            # Get all service types for mapping IDs to names
-            all_service_types = await self.get_all_service_types()
-            service_types_map = {st["service_type_id"]: st["name"] for st in all_service_types}
-            
-            # Format appointments for voice-friendly output
-            appointments_list = []
-            appointment_details = []
-            for apt in response.data:
-                apt_id = apt.get("appointment_id", "")
-                apt_date = apt.get("appointment_date", "")
-                apt_time = apt.get("appointment_time", "")
+
+            duration_ms = (time.time() - start_time) * 1000
+            self.metrics.record_api_call("appointments/agent/lookup", duration_ms, response.status_code == 200)
+
+            if response.status_code == 200:
+                data = response.json()
+                appointments = data.get("appointments", [])
                 
-                # Get service name from service_type_id
-                service_type_id = apt.get("service_type_id")
-                service = service_types_map.get(service_type_id, "general")
-                
-                provider_id = apt.get("provider_id")
-                provider_name = providers_map.get(provider_id, "a provider")
-                
-                try:
-                    date_obj = datetime.fromisoformat(apt_date).date() if isinstance(apt_date, str) else apt_date
-                    formatted_date = date_obj.strftime("%A, %B %d")
-                    
-                    time_obj = datetime.strptime(apt_time, "%H:%M:%S").time() if isinstance(apt_time, str) else apt_time
-                    formatted_time = time_obj.strftime("%I:%M %p").lstrip("0")
-                    
-                    appointment_text = f"{formatted_date} at {formatted_time} with {provider_name} for {service}"
-                    appointments_list.append(appointment_text)
-                    appointment_details.append({
-                        "id": apt_id,
-                        "text": appointment_text,
-                        "date": formatted_date,
-                        "time": formatted_time
-                    })
-                except Exception:
-                    appointment_text = f"{apt_date} at {apt_time} with {provider_name} for {service}"
-                    appointments_list.append(appointment_text)
-                    appointment_details.append({
-                        "id": apt_id,
-                        "text": appointment_text,
-                        "date": apt_date,
-                        "time": apt_time
-                    })
-            
-            # Build response with appointment IDs for cancellation
-            # Format: Include appointment ID in a way that's readable but not too verbose
-            if len(appointments_list) == 1:
-                result = f"You have one appointment scheduled: {appointments_list[0]}"
-                # Include appointment ID for cancellation (the LLM will extract it if needed)
-                result += f" The appointment ID is {appointment_details[0]['id']}."
+                logger.info(
+                    f"appointments_lookup | count={len(appointments)} | latency_ms={duration_ms:.0f} | "
+                    f"agent_id={ctx['agent_id']} | call_id={ctx['call_id']}"
+                )
+
+                if not appointments:
+                    return "You don't have any upcoming scheduled appointments."
+
+                # Format appointments for voice-friendly output
+                appointments_list = []
+                appointment_details = []
+                for apt in appointments:
+                    apt_id = apt.get("appointment_id", "")
+                    apt_date = apt.get("appointment_date", "")
+                    apt_time = apt.get("appointment_time", "")
+                    service = apt.get("service_type", "general")
+                    provider_name = apt.get("provider_name", "a provider")
+
+                    try:
+                        date_obj = datetime.fromisoformat(apt_date).date() if isinstance(apt_date, str) else apt_date
+                        formatted_date = date_obj.strftime("%A, %B %d")
+
+                        time_obj = datetime.strptime(apt_time, "%H:%M:%S").time() if isinstance(apt_time, str) else apt_time
+                        formatted_time = time_obj.strftime("%I:%M %p").lstrip("0")
+
+                        appointment_text = f"{formatted_date} at {formatted_time} with {provider_name} for {service}"
+                        appointments_list.append(appointment_text)
+                        appointment_details.append({
+                            "id": apt_id,
+                            "text": appointment_text,
+                            "date": formatted_date,
+                            "time": formatted_time
+                        })
+                    except Exception:
+                        appointment_text = f"{apt_date} at {apt_time} with {provider_name} for {service}"
+                        appointments_list.append(appointment_text)
+                        appointment_details.append({
+                            "id": apt_id,
+                            "text": appointment_text,
+                            "date": apt_date,
+                            "time": apt_time
+                        })
+
+                # Build response with appointment IDs for cancellation
+                if len(appointments_list) == 1:
+                    result = f"You have one appointment scheduled: {appointments_list[0]}"
+                    result += f" The appointment ID is {appointment_details[0]['id']}."
+                else:
+                    result = f"You have {len(appointments_list)} appointments scheduled. "
+                    for i, detail in enumerate(appointment_details, 1):
+                        result += f"Appointment {i} is {detail['text']} with ID {detail['id']}. "
+
+                return result
             else:
-                result = f"You have {len(appointments_list)} appointments scheduled. "
-                for i, detail in enumerate(appointment_details, 1):
-                    result += f"Appointment {i} is {detail['text']} with ID {detail['id']}. "
-            
-            return result
+                logger.warning(
+                    f"appointments_lookup_api_error | status={response.status_code} | "
+                    f"agent_id={ctx['agent_id']}"
+                )
+                return "I'm sorry, I'm having trouble looking up your appointments right now. Please try again in a moment."
 
         except Exception as e:
-            logger.error(f"Error looking up appointments for {self.agent_id}: {e}")
+            ctx = self._log_context()
+            logger.error(f"appointments_lookup_exception | error={str(e)[:100]} | agent_id={ctx['agent_id']}")
             return "I'm sorry, I'm having trouble looking up your appointments right now. Please try again in a moment."
 
     async def cancel_appointment(
@@ -1395,84 +1891,105 @@ class DatabaseHelper:
         appointment_id: str,
         patient_id: Optional[str] = None,
         name: Optional[str] = None,
-        phone: Optional[str] = None
+        phone: Optional[str] = None,
+        reason: Optional[str] = None,
     ) -> Tuple[bool, str]:
         """
-        Cancel an appointment. Requires appointment_id.
+        Cancel an appointment via backend API. Requires appointment_id.
         Optionally verify patient identity with patient_id, name, or phone.
         """
+        import time
+        start_time = time.time()
+        
+        backend_url = os.getenv("BACKEND_URL", "http://localhost:8000")
+        api_key = os.getenv("AGENT_API_KEY")
+
+        if backend_url.startswith("http://") and "ngrok" in backend_url:
+            backend_url = backend_url.replace("http://", "https://", 1)
+
         try:
-            client = self._ensure_client()
             organization_id = self._ensure_organization_id()
+            ctx = self._log_context()
             
-            # First, get the appointment to verify it exists and belongs to the patient
-            apt_response = (
-                client.table("appointments")
-                .select("appointment_id, patient_id, appointment_date, appointment_time, service_type, status")
-                .eq("organization_id", organization_id)
-                .eq("appointment_id", appointment_id)
-                .execute()
-            )
-            
-            if not apt_response.data:
-                return (False, "I couldn't find that appointment. Please check the appointment details and try again.")
-            
-            appointment = apt_response.data[0]
-            
-            if appointment.get("status") != "scheduled":
-                return (False, f"That appointment is already {appointment.get('status')} and cannot be cancelled.")
-            
-            # Verify patient if provided
-            if patient_id or name or phone:
-                apt_patient_id = appointment.get("patient_id")
+            payload = {
+                "organization_id": organization_id,
+                "appointment_id": appointment_id,
+            }
+            if patient_id:
+                payload["patient_id"] = patient_id
+            if phone:
+                payload["phone"] = normalize_phone_number(phone)
+            if name:
+                payload["name"] = name
+            if reason:
+                payload["reason"] = reason[:500]  # Max 500 chars
+
+            async with httpx.AsyncClient(follow_redirects=True, timeout=API_TIMEOUT_SECONDS) as client:
+                headers = {"Content-Type": "application/json"}
+                if api_key:
+                    headers["X-API-Key"] = api_key
+                if ctx["call_id"]:
+                    headers["X-Call-ID"] = ctx["call_id"]
+
+                response = await client.post(
+                    f"{backend_url}/appointments/agent/cancel",
+                    json=payload,
+                    headers=headers,
+                )
+
+                duration_ms = (time.time() - start_time) * 1000
+                self.metrics.record_api_call("appointments/agent/cancel", duration_ms, response.status_code == 200)
+
+            duration_ms = (time.time() - start_time) * 1000
+            self.metrics.record_api_call("appointments/agent/cancel", duration_ms, response.status_code == 200)
+
+            if response.status_code == 200:
+                data = response.json()
                 
-                if patient_id and apt_patient_id != patient_id:
-                    return (False, "That appointment doesn't match your patient record. Please verify your information.")
+                logger.info(
+                    f"appointment_cancel | success={data.get('success')} | "
+                    f"apt_id={appointment_id} | latency_ms={duration_ms:.0f} | "
+                    f"agent_id={ctx['agent_id']} | call_id={ctx['call_id']}"
+                )
                 
-                if name or phone:
-                    patient_response = (
-                        client.table("patients")
-                        .select("patient_id")
-                        .eq("organization_id", organization_id)
-                        .eq("patient_id", apt_patient_id)
-                        .execute()
-                    )
+                if data.get("success"):
+                    # Format confirmation message
+                    cancelled_date = data.get("cancelled_date", "")
+                    cancelled_time = data.get("cancelled_time", "")
+
+                    try:
+                        date_obj = datetime.fromisoformat(cancelled_date).date() if isinstance(cancelled_date, str) else cancelled_date
+                        formatted_date = date_obj.strftime("%A, %B %d")
+
+                        time_obj = datetime.strptime(cancelled_time, "%H:%M:%S").time() if isinstance(cancelled_time, str) else cancelled_time
+                        formatted_time = time_obj.strftime("%I:%M %p").lstrip("0")
+
+                        return (True, f"Your appointment for {formatted_date} at {formatted_time} has been cancelled. Is there anything else I can help you with?")
+                    except Exception:
+                        return (True, "Your appointment has been cancelled. Is there anything else I can help you with?")
+                else:
+                    # Handle specific error cases
+                    error = data.get("error", "")
+                    message = data.get("message", "")
                     
-                    if patient_response.data:
-                        patient = patient_response.data[0]
-                        if name and not patient.get("full_name", "").lower().startswith(name.lower()):
-                            return (False, "The appointment doesn't match the name provided. Please verify your information.")
-                        if phone and patient.get("phone") != phone:
-                            return (False, "The appointment doesn't match the phone number provided. Please verify your information.")
-            
-            # Cancel the appointment
-            update_response = (
-                client.table("appointments")
-                .update({"status": "cancelled"})
-                .eq("appointment_id", appointment_id)
-                .eq("organization_id", organization_id)
-                .execute()
-            )
-            
-            if not update_response.data:
-                return (False, "Failed to cancel the appointment. Please try again or contact the office directly.")
-            
-            # Format confirmation message
-            apt_date = appointment.get("appointment_date", "")
-            apt_time = appointment.get("appointment_time", "")
-            try:
-                date_obj = datetime.fromisoformat(apt_date).date() if isinstance(apt_date, str) else apt_date
-                formatted_date = date_obj.strftime("%A, %B %d")
-                
-                time_obj = datetime.strptime(apt_time, "%H:%M:%S").time() if isinstance(apt_time, str) else apt_time
-                formatted_time = time_obj.strftime("%I:%M %p").lstrip("0")
-                
-                return (True, f"Your appointment for {formatted_date} at {formatted_time} has been cancelled. Is there anything else I can help you with?")
-            except Exception:
-                return (True, "Your appointment has been cancelled. Is there anything else I can help you with?")
+                    if error == "already_cancelled":
+                        return (False, "That appointment was already cancelled.")
+                    elif error == "verification_failed":
+                        return (False, message or "The appointment doesn't match your information. Please verify your details.")
+                    elif error == "not_found":
+                        return (False, "I couldn't find that appointment. Please check the appointment details and try again.")
+                    else:
+                        return (False, message or "Failed to cancel the appointment. Please try again or contact the office directly.")
+            else:
+                logger.warning(
+                    f"appointment_cancel_api_error | status={response.status_code} | "
+                    f"agent_id={ctx['agent_id']}"
+                )
+                return (False, "I'm having trouble cancelling your appointment right now. Please try again or contact the office directly.")
                 
         except Exception as e:
-            logger.error(f"Error cancelling appointment for {self.agent_id}: {e}")
+            ctx = self._log_context()
+            logger.error(f"appointment_cancel_exception | error={str(e)[:100]} | agent_id={ctx['agent_id']}")
             return (False, "I'm sorry, I encountered an error while cancelling your appointment. Please try again or contact the office directly.")
 
 
@@ -1531,28 +2048,73 @@ class DentalAgent(Agent):
         day_of_week = now.strftime("%A")
         current_time = now.strftime("%I:%M %p").lstrip("0")
         
-        # Token-efficient instructions (~400 tokens total vs ~1000 before)
+        # Gold-standard dental call workflow with checklist-based state machine
         enhanced_instructions = f"""{ADMIN_INSTRUCTIONS}
 
 {base_instructions}
 
 TODAY: {today_formatted}, {current_time} ({org_timezone})
 
-BOOKING WORKFLOW (follow this order):
-1. Patient wants appointment → Ask what SERVICE they need (or call get_service_types if unsure)
-2. Get the DATE preference
-3. Call check_availability(date="YYYY-MM-DD", service_type="...") - BOTH required
-4. Present times → User picks one
-5. Collect: name, DOB, phone (offer caller's), email - ONE at a time
-6. Confirm ALL details → Call book_appointment
+═══ CALL WORKFLOW (follow naturally, one step at a time) ═══
 
-DATE RULES: Calculate dates yourself. "tomorrow"→next day, "next {day_of_week}"→7+ days. Pass to tools as YYYY-MM-DD. Times as HH:MM:SS (2 PM=14:00:00). Confirm conversationally.
+1️⃣ INTENT: What does the caller need?
+   • Book appointment → continue below
+   • Reschedule/cancel → call lookup_patient first, then help or transfer
+   • Question → answer using lookup_policy or transfer if needed
+   • Transfer → say goodbye, then call transfer_call
 
-PHONE NUMBER: Ask "What's the best phone number to reach you? Or would you like to use the number you're calling from?" If they choose their caller number, just say "Great, I'll use this number" and move on - do NOT ask them to confirm it. Only confirm digit-by-digit if they provide a DIFFERENT number.
+2️⃣ BOOKING CONTEXT: "Are you booking for yourself or someone else?"
+   • Self → patient = caller
+   • Someone else → collect PATIENT's name/DOB separately, caller phone may differ
 
-PATIENT DATA: For new patients ask name, confirm spelling if needed, phone (as above), email. Phone format: add +1 if 10 digits.
+3️⃣ PATIENT IDENTITY (ask ONE question at a time):
+   Existing patient path:
+   • Ask for phone OR date of birth
+   • Call lookup_patient to verify
+   • Confirm: "I found [name], is that correct?"
+   
+   New patient path:
+   • First and last name (confirm spelling if unusual)
+   • Date of birth
+   • Phone (offer: "Would you like to use the number you're calling from?")
+   • Email (optional but helpful for confirmations)
 
-TRANSFER: Only if patient explicitly requests human OR issue beyond your tools. Say brief goodbye first, then call transfer_call immediately.
+4️⃣ SERVICE: "What type of appointment do you need?"
+   • If unsure, call get_service_types to list options
+   • Confirm selection before proceeding
+
+5️⃣ DATE & TIME:
+   • Get date preference
+   • Call check_availability(date="YYYY-MM-DD", service_type="...")
+   • Present 2-3 options naturally: "I have 10 AM, 2 PM, or 4:30 PM available"
+   • Let them choose
+
+6️⃣ CONFIRMATION SUMMARY (say ALL of these):
+   • Patient name
+   • Service type
+   • Date (spoken naturally: "Wednesday, January 15th")
+   • Time (spoken naturally: "at 2 PM")
+   • Ask: "Does everything sound correct?"
+
+7️⃣ BOOK: Only after confirmation, call book_appointment
+   • Backend sends text/email confirmations automatically
+   • Tell caller: "You're all set! I've sent a confirmation to your phone/email."
+
+8️⃣ WRAP-UP: "Is there anything else I can help you with today?"
+
+═══ RULES ═══
+
+DATES: Calculate yourself. "tomorrow"→+1 day, "next {day_of_week}"→7+ days. Pass YYYY-MM-DD to tools. Speak dates naturally.
+
+TIMES: Pass as HH:MM:SS (2 PM = 14:00:00). Speak times naturally.
+
+PHONE: If they choose their caller number, say "Great, I'll use this number" and move on. Only read back digit-by-digit if they provide a DIFFERENT number.
+
+BOOKING FOR SOMEONE ELSE: The patient info (name, DOB) should be for the PATIENT, not the caller. Phone can be either.
+
+NEVER COLLECT: Address, insurance details, medical history (these go through the confirmation link).
+
+TRANSFER: Only if caller explicitly requests human OR issue beyond your tools. Say brief goodbye first.
 """
         
         super().__init__(instructions=enhanced_instructions)
@@ -2185,6 +2747,8 @@ async def entrypoint(ctx: JobContext):
     # Background task: Notify backend about call creation (non-blocking)
     async def notify_backend_call_creation():
         """Notify backend about call creation in the background"""
+        import hashlib
+        
         backend_url = os.getenv("BACKEND_URL", "http://localhost:8000")
         api_key = os.getenv("AGENT_API_KEY")
 
@@ -2192,9 +2756,16 @@ async def entrypoint(ctx: JobContext):
         if backend_url.startswith("http://") and "ngrok" in backend_url:
             backend_url = backend_url.replace("http://", "https://", 1)
 
+        # Generate idempotency key to prevent duplicate call records on retry
+        idempotency_data = f"{agent_id}:{db.organization_id}:{ctx.room.name}"
+        idempotency_key = hashlib.sha256(idempotency_data.encode()).hexdigest()[:32]
+
         try:
             async with httpx.AsyncClient(follow_redirects=True, timeout=10.0) as client:
-                headers = {"Content-Type": "application/json"}
+                headers = {
+                    "Content-Type": "application/json",
+                    "Idempotency-Key": idempotency_key,
+                }
                 if api_key:
                     headers["X-API-Key"] = api_key
 
@@ -2209,26 +2780,42 @@ async def entrypoint(ctx: JobContext):
 
                 if called_number:
                     request_payload["called_number"] = called_number
+                if caller_phone:
+                    request_payload["from_phone"] = caller_phone
 
                 response = await client.post(
-                    f"{backend_url}/calls/create-from-agent",
+                    f"{backend_url}/calls/agent",
                     json=request_payload,
                     headers=headers,
                 )
                 if response.status_code in (200, 201):
                     result = response.json()
-                    logger.info(f"✅ Call record created: {result.get('call_id')}")
-                    print(f"[CONSOLE] ✅ Call record: {result.get('call_id')}")
+                    call_id = result.get('call_id')
+                    # Store call_id on db helper for use in appointment creation
+                    if call_id:
+                        db._call_id = call_id
+                        logger.info(
+                            f"call_created | call_id={call_id} | room={ctx.room.name} | "
+                            f"agent_id={agent_id} | org_id={db.organization_id}"
+                        )
+                        print(f"[CONSOLE] ✅ Call record: {call_id}")
+                    else:
+                        logger.warning(
+                            f"call_created_no_id | room={ctx.room.name} | agent_id={agent_id}"
+                        )
+                        print("[CONSOLE] ⚠️ Call record created but no call_id returned")
                 else:
                     # Improved error logging for debugging
                     error_body = response.text[:200] if hasattr(response, 'text') else "N/A"
                     logger.warning(
-                        f"⚠️ Failed to create call record: {response.status_code} - "
-                        f"URL: {backend_url}/calls/create-from-agent, "
-                        f"Response: {error_body}"
+                        f"call_create_failed | status={response.status_code} | "
+                        f"room={ctx.room.name} | agent_id={agent_id} | error={error_body[:100]}"
                     )
         except Exception as e:
-            logger.error(f"❌ Error creating call record: {e}")
+            logger.error(
+                f"call_create_exception | error={str(e)[:100]} | "
+                f"room={ctx.room.name} | agent_id={agent_id}"
+            )
 
     # Start background tasks (non-blocking - don't await)
     asyncio.create_task(update_room_metadata_background())
@@ -2396,8 +2983,15 @@ async def entrypoint(ctx: JobContext):
         # Convert created_at timestamp to ISO string
         timestamp = datetime.fromtimestamp(ev.created_at).isoformat()
         
-        logger.info(f"[TRANSCRIPT] {speaker.upper()}: {text}")
-        print(f"[CONSOLE] {speaker.upper()}: {text[:100]}...")  # Print first 100 chars for visibility
+        # PHI protection: Log only metadata, not raw transcript content
+        # Raw content is stored in transcript_list for backend submission only
+        logger.info(
+            f"transcript_turn | speaker={speaker} | chars={len(text)} | "
+            f"room={ctx.room.name} | agent_id={agent_id}"
+        )
+        # Console output for debugging (truncated, development only)
+        if os.getenv("DEBUG_TRANSCRIPTS", "false").lower() == "true":
+            print(f"[CONSOLE] {speaker.upper()}: {text[:50]}...")
         
         # Add to transcript list
         transcript_list.append({
@@ -2409,6 +3003,8 @@ async def entrypoint(ctx: JobContext):
 
     async def send_full_transcript_on_shutdown():
         """Send complete transcript to backend when call ends"""
+        import hashlib
+        
         if not transcript_list:
             logger.info("No transcripts to send")
             return
@@ -2420,32 +3016,57 @@ async def entrypoint(ctx: JobContext):
         if backend_url.startswith("http://") and "ngrok" in backend_url:
             backend_url = backend_url.replace("http://", "https://", 1)
         
+        call_ended_at = datetime.now().isoformat()
+        
+        # Generate idempotency key to prevent duplicate transcripts on retry
+        # Use call_id (most stable) or fall back to room_name
+        # This prevents duplicates even if retries happen across minute boundaries
+        idempotency_base = db._call_id if db._call_id else ctx.room.name
+        idempotency_data = f"transcript:{idempotency_base}:{agent_id}"
+        idempotency_key = hashlib.sha256(idempotency_data.encode()).hexdigest()[:32]
+        
         try:
             async with httpx.AsyncClient(follow_redirects=True, timeout=10.0) as client:
-                headers = {"Content-Type": "application/json"}
+                headers = {
+                    "Content-Type": "application/json",
+                    "Idempotency-Key": idempotency_key,
+                }
                 if api_key:
                     headers["X-API-Key"] = api_key
+                # Add call_id for correlation if available
+                if db._call_id:
+                    headers["X-Call-ID"] = db._call_id
                 
                 response = await client.post(
-                    f"{backend_url}/calls/transcript/rough",
+                    f"{backend_url}/calls/agent/transcript/rough",
                     json={
                         "room_name": ctx.room.name,
                         "agent_id": agent_id,
                         "organization_id": db.organization_id,
+                        "call_id": db._call_id,  # Include call_id for linking
                         "transcripts": transcript_list,  # Full array of all transcripts
-                        "call_ended_at": datetime.now().isoformat(),
+                        "call_ended_at": call_ended_at,
                         "total_turns": len(transcript_list),
                     },
                     headers=headers,
                 )
                 if response.status_code in (200, 201):
-                    logger.info(f"✅ Full transcript sent to backend ({len(transcript_list)} turns)")
+                    logger.info(
+                        f"transcript_sent | turns={len(transcript_list)} | room={ctx.room.name} | "
+                        f"agent_id={agent_id} | call_id={db._call_id or 'N/A'}"
+                    )
                     print(f"[CONSOLE] ✅ Full transcript sent: {len(transcript_list)} turns")
                 else:
-                    logger.warning(f"Failed to send full transcript: {response.status_code} - {response.text}")
+                    logger.warning(
+                        f"transcript_send_failed | status={response.status_code} | "
+                        f"room={ctx.room.name} | agent_id={agent_id} | error={response.text[:100]}"
+                    )
                     print(f"[CONSOLE] WARNING: Failed to send transcript: {response.status_code}")
         except Exception as e:
-            logger.error(f"Error sending full transcript: {e}")
+            logger.error(
+                f"transcript_exception | error={str(e)[:100]} | "
+                f"room={ctx.room.name} | agent_id={agent_id} | call_id={db._call_id or 'N/A'}"
+            )
             print(f"[CONSOLE] ERROR: Failed to send transcript: {e}")
 
     ctx.add_shutdown_callback(send_full_transcript_on_shutdown)
