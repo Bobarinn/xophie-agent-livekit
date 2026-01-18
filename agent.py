@@ -384,21 +384,24 @@ def parse_time_slot(time_slot_str: str, timezone: Optional[str] = None) -> Tuple
     - "next Tuesday at 2:00 PM"
     - "tomorrow at 10:00 AM"
     - "2026-01-06 12:30 PM"
+    - "2026-01-06 12:30:00"
     """
     if not time_slot_str or not time_slot_str.strip():
         raise ValueError("Time slot string cannot be empty. Must include both date and time.")
     
     time_slot_str = time_slot_str.strip()
     
-    # Pattern to match time (e.g., "12:30 PM", "2:00 AM", "14:30")
-    time_pattern = r"(\d{1,2}):(\d{2})\s*(AM|PM)?"
+    # Pattern to match time (e.g., "12:30 PM", "2:00 AM", "14:30", "09:00:00")
+    # Matches HH:MM with optional :SS and optional AM/PM
+    time_pattern = r"(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM)?"
     time_match = re.search(time_pattern, time_slot_str, re.IGNORECASE)
 
     time_str = None
     if time_match:
         hour = int(time_match.group(1))
         minute = int(time_match.group(2))
-        am_pm = time_match.group(3)
+        # seconds = time_match.group(3)  # Not used but matched
+        am_pm = time_match.group(4)
 
         if am_pm:
             am_pm = am_pm.upper()
@@ -409,17 +412,20 @@ def parse_time_slot(time_slot_str: str, timezone: Optional[str] = None) -> Tuple
 
         time_str = f"{hour:02d}:{minute:02d}:00"
         # Remove the time pattern from the string to get the date part
-        date_part = re.sub(time_pattern, "", time_slot_str, flags=re.IGNORECASE).strip()
+        # Use a pattern that matches the full time including optional seconds
+        full_time_pattern = r"\d{1,2}:\d{2}(?::\d{2})?\s*(?:AM|PM)?"
+        date_part = re.sub(full_time_pattern, "", time_slot_str, flags=re.IGNORECASE).strip()
         # Clean up common separators like "at", "on"
         date_part = re.sub(r"\s+(at|on)\s+", " ", date_part, flags=re.IGNORECASE).strip()
     else:
         date_part = time_slot_str
 
-    # If date_part is empty after removing time, raise error
-    if not date_part:
+    # If date_part is empty or only contains punctuation/whitespace after removing time, raise error
+    cleaned_date_part = date_part.replace(":", "").replace("-", "").replace("/", "").strip()
+    if not date_part or not cleaned_date_part:
         raise ValueError(
             f"Could not extract date from '{time_slot_str}'. "
-            "The time slot must include both date and time (e.g., 'January 6, 2026 12:30 PM')."
+            "The time slot must include both date and time (e.g., '2026-01-22 09:00:00' or 'January 6, 2026 12:30 PM')."
         )
 
     # Parse the date part (handles relative dates like "tomorrow", "next Tuesday")
@@ -429,13 +435,13 @@ def parse_time_slot(time_slot_str: str, timezone: Optional[str] = None) -> Tuple
         raise ValueError(
             f"Could not understand the date in '{time_slot_str}'. "
             f"Error: {str(e)}. "
-            "Please provide the full date and time together (e.g., 'January 6, 2026 12:30 PM')."
+            "Please provide the full date and time together (e.g., '2026-01-22 09:00:00' or 'January 6, 2026 12:30 PM')."
         )
 
     if not time_str:
         raise ValueError(
             f"Could not extract time from '{time_slot_str}'. "
-            "Please include a time like '10:00 AM' along with the date."
+            "Please include a time like '10:00 AM' or '10:00:00' along with the date."
         )
 
     return (date_str, time_str)
@@ -462,9 +468,10 @@ class DatabaseHelper:
     def __init__(self, agent_id: str, organization_id: Optional[str] = None):
         self.agent_id = agent_id
         self.organization_id: Optional[str] = organization_id
+        self.location_id: Optional[str] = None
         self.organization_timezone: Optional[str] = None
         self.organization_transfer_number: Optional[str] = None
-        
+
         # Call tracking
         self._call_id: Optional[str] = None
         
@@ -531,16 +538,18 @@ class DatabaseHelper:
 
             if response.status_code == 200:
                 data = response.json()
-                
-                # Store organization details
+
+                # Store organization and location details
                 self.organization_id = data.get("organization_id")
+                self.location_id = data.get("location_id")
                 org_data = data.get("organization", {})
-                self.organization_timezone = org_data.get("timezone", "UTC")
-                self.organization_transfer_number = org_data.get("transfer_number")
-                
+                location_data = data.get("location", {})
+                self.organization_timezone = location_data.get("timezone") or org_data.get("timezone", "UTC")
+                self.organization_transfer_number = location_data.get("phone_number") or org_data.get("transfer_number")
+
                 logger.info(
                     f"agent_config_loaded | agent_id={self.agent_id} | "
-                    f"org_id={self.organization_id} | latency_ms={duration_ms:.0f}"
+                    f"org_id={self.organization_id} | location_id={self.location_id} | latency_ms={duration_ms:.0f}"
                 )
 
                 return {
@@ -576,7 +585,14 @@ class DatabaseHelper:
                 f"Organization ID not resolved for agent {self.agent_id}. Call get_agent_config() first."
             )
         return self.organization_id
-    
+
+    def _ensure_location_id(self) -> str:
+        if not self.location_id:
+            raise RuntimeError(
+                f"Location ID not resolved for agent {self.agent_id}. Call get_agent_config() first."
+            )
+        return self.location_id
+
     def get_transfer_number(self) -> Optional[str]:
         """Get the transfer number for this organization."""
         return self.organization_transfer_number
@@ -608,9 +624,13 @@ class DatabaseHelper:
 
         try:
             organization_id = self._ensure_organization_id()
+            location_id = self._ensure_location_id()
             ctx = self._log_context()
-            
-            payload = {"organization_id": organization_id}
+
+            payload = {
+                "organization_id": organization_id,
+                "location_id": location_id
+            }
             if phone:
                 payload["phone"] = normalize_phone_number(phone)
             if email:
@@ -677,10 +697,12 @@ class DatabaseHelper:
 
         try:
             organization_id = self._ensure_organization_id()
+            location_id = self._ensure_location_id()
             ctx = self._log_context()
-            
+
             payload = {
                 "organization_id": organization_id,
+                "location_id": location_id,
                 "full_name": full_name.strip(),
                 "date_of_birth": dob,
             }
@@ -689,8 +711,8 @@ class DatabaseHelper:
             if email:
                 payload["email"] = email.lower().strip()
 
-            # Generate idempotency key based on org + name + dob + phone/email
-            idem_source = f"{organization_id}:{full_name.lower().strip()}:{dob}"
+            # Generate idempotency key based on org + location + name + dob + phone/email
+            idem_source = f"{organization_id}:{location_id}:{full_name.lower().strip()}:{dob}"
             if phone:
                 idem_source += f":{normalize_phone_number(phone)}"
             idempotency_key = hashlib.sha256(idem_source.encode()).hexdigest()[:32]
@@ -760,10 +782,12 @@ class DatabaseHelper:
 
         try:
             organization_id = self._ensure_organization_id()
+            location_id = self._ensure_location_id()
             ctx = self._log_context()
-            
+
             payload = {
                 "organization_id": organization_id,
+                "location_id": location_id,
                 "patient_id": patient_id,
             }
             if full_name:
@@ -832,9 +856,13 @@ class DatabaseHelper:
 
         try:
             organization_id = self._ensure_organization_id()
+            location_id = self._ensure_location_id()
             ctx = self._log_context()
-            
-            params = {"organization_id": organization_id}
+
+            params = {
+                "organization_id": organization_id,
+                "location_id": location_id
+            }
             if service_type_id:
                 params["service_type_id"] = service_type_id
 
@@ -923,8 +951,9 @@ class DatabaseHelper:
 
         try:
             organization_id = self._ensure_organization_id()
+            location_id = self._ensure_location_id()
             ctx = self._log_context()
-            
+
             async with httpx.AsyncClient(follow_redirects=True, timeout=API_TIMEOUT_SECONDS) as client:
                 headers = {"Content-Type": "application/json"}
                 if api_key:
@@ -932,7 +961,10 @@ class DatabaseHelper:
 
                 response = await client.get(
                     f"{backend_url}/service-types/agent",
-                    params={"organization_id": organization_id},
+                    params={
+                        "organization_id": organization_id,
+                        "location_id": location_id
+                    },
                     headers=headers,
                 )
 
@@ -987,6 +1019,7 @@ class DatabaseHelper:
         
         try:
             organization_id = self._ensure_organization_id()
+            location_id = self._ensure_location_id()
             backend_url = os.getenv("BACKEND_URL", "http://localhost:8000")
             api_key = os.getenv("AGENT_API_KEY")
 
@@ -997,6 +1030,7 @@ class DatabaseHelper:
             # Prepare request payload - service_type is required
             payload = {
                 "organization_id": organization_id,
+                "location_id": location_id,
                 "specific_date": date_str,
                 "service_type": service_type,  # REQUIRED for duration-aware availability
                 "limit": 10,
@@ -1108,6 +1142,7 @@ class DatabaseHelper:
         return {
             "agent_id": self.agent_id,
             "organization_id": self.organization_id or "",
+            "location_id": self.location_id or "",
             "call_id": self._call_id or "",
         }
 
@@ -1135,8 +1170,9 @@ class DatabaseHelper:
         import time
         start_time = time.time()
 
-        # Use internal organization_id (prevents drift/mismatches)
+        # Use internal organization_id and location_id (prevents drift/mismatches)
         organization_id = self._ensure_organization_id()
+        location_id = self._ensure_location_id()
         ctx = self._log_context()
 
         backend_url = os.getenv("BACKEND_URL", "http://localhost:8000")
@@ -1153,6 +1189,7 @@ class DatabaseHelper:
 
         payload = {
             "organization_id": organization_id,
+            "location_id": location_id,
             "patient_id": patient_id,
             "provider_id": provider_id,
             "appointment_date": appointment_date,
@@ -1272,25 +1309,70 @@ class DatabaseHelper:
                     appointment_time_str = parts[1]
                     
                     # Validate date format
-                    datetime.strptime(appointment_date_str, "%Y-%m-%d")
+                    try:
+                        datetime.strptime(appointment_date_str, "%Y-%m-%d")
+                    except ValueError:
+                        logger.error(f"Invalid date format in time_slot: '{appointment_date_str}'")
+                        return (
+                            False, 
+                            f"TOOL ERROR: Invalid date format '{appointment_date_str}'. "
+                            "time_slot must be 'YYYY-MM-DD HH:MM:SS' (e.g., '2026-01-22 09:00:00'). "
+                            "Combine the appointment date with the time."
+                        )
                     
                     # Validate time format (accept HH:MM:SS or HH:MM)
                     if len(appointment_time_str.split(':')) == 2:
                         appointment_time_str = f"{appointment_time_str}:00"
-                    datetime.strptime(appointment_time_str, "%H:%M:%S")
+                    try:
+                        datetime.strptime(appointment_time_str, "%H:%M:%S")
+                    except ValueError:
+                        logger.error(f"Invalid time format in time_slot: '{appointment_time_str}'")
+                        return (
+                            False,
+                            f"TOOL ERROR: Invalid time format '{appointment_time_str}'. "
+                            "Use HH:MM:SS format (e.g., '09:00:00' for 9 AM, '14:00:00' for 2 PM)."
+                        )
                     
+                elif len(parts) == 1:
+                    # Only one part - check if it's just time (contains : but doesn't look like a date)
+                    if ':' in parts[0] and not parts[0].startswith(('19', '20')):
+                        logger.error(f"Time-only input received for time_slot: '{time_slot}'")
+                        return (
+                            False,
+                            f"TOOL ERROR: Received only time '{time_slot}' without date. "
+                            "time_slot MUST be 'YYYY-MM-DD HH:MM:SS'. "
+                            "Example: '2026-01-22 09:00:00' for January 22nd, 2026 at 9 AM. "
+                            "Combine the confirmed date with the time before calling book_appointment."
+                        )
+                    else:
+                        # Fallback: try the old parsing method for backward compatibility
+                        org_timezone = self.organization_timezone or "UTC"
+                        appointment_date_str, appointment_time_str = parse_time_slot(
+                            time_slot, 
+                            timezone=org_timezone
+                        )
                 else:
-                    # Fallback: try the old parsing method for backward compatibility
+                    # More than 2 parts - might be a natural language date
                     org_timezone = self.organization_timezone or "UTC"
                     appointment_date_str, appointment_time_str = parse_time_slot(
                         time_slot, 
                         timezone=org_timezone
                     )
                     
-            except ValueError:
+            except ValueError as e:
+                error_msg = str(e)
+                logger.error(f"Failed to parse time_slot '{time_slot}': {error_msg}")
+                if "date" in error_msg.lower() or "could not extract date" in error_msg.lower():
+                    return (
+                        False, 
+                        f"TOOL ERROR: Could not parse date from '{time_slot}'. "
+                        "time_slot must be 'YYYY-MM-DD HH:MM:SS' (e.g., '2026-01-22 09:00:00'). "
+                        "Include both the date and time."
+                    )
                 return (
                     False, 
-                    "I had trouble with the appointment time. Could you confirm the date and time again?"
+                    f"TOOL ERROR: Could not parse time_slot '{time_slot}': {error_msg}. "
+                    "Use format 'YYYY-MM-DD HH:MM:SS'."
                 )
 
             try:
@@ -1566,10 +1648,12 @@ class DatabaseHelper:
 
         try:
             organization_id = self._ensure_organization_id()
+            location_id = self._ensure_location_id()
             ctx = self._log_context()
 
             payload = {
                 "organization_id": organization_id,
+                "location_id": location_id,
                 "query": topic,
                 "limit": 5,
             }
@@ -1789,10 +1873,12 @@ class DatabaseHelper:
 
         try:
             organization_id = self._ensure_organization_id()
+            location_id = self._ensure_location_id()
             ctx = self._log_context()
-            
+
             payload = {
                 "organization_id": organization_id,
+                "location_id": location_id,
                 "include_past": include_past,
                 "limit": 10,
             }
@@ -1909,10 +1995,12 @@ class DatabaseHelper:
 
         try:
             organization_id = self._ensure_organization_id()
+            location_id = self._ensure_location_id()
             ctx = self._log_context()
-            
+
             payload = {
                 "organization_id": organization_id,
+                "location_id": location_id,
                 "appointment_id": appointment_id,
             }
             if patient_id:
@@ -1940,52 +2028,49 @@ class DatabaseHelper:
                 duration_ms = (time.time() - start_time) * 1000
                 self.metrics.record_api_call("appointments/agent/cancel", duration_ms, response.status_code == 200)
 
-            duration_ms = (time.time() - start_time) * 1000
-            self.metrics.record_api_call("appointments/agent/cancel", duration_ms, response.status_code == 200)
-
-            if response.status_code == 200:
-                data = response.json()
-                
-                logger.info(
-                    f"appointment_cancel | success={data.get('success')} | "
-                    f"apt_id={appointment_id} | latency_ms={duration_ms:.0f} | "
-                    f"agent_id={ctx['agent_id']} | call_id={ctx['call_id']}"
-                )
-                
-                if data.get("success"):
-                    # Format confirmation message
-                    cancelled_date = data.get("cancelled_date", "")
-                    cancelled_time = data.get("cancelled_time", "")
-
-                    try:
-                        date_obj = datetime.fromisoformat(cancelled_date).date() if isinstance(cancelled_date, str) else cancelled_date
-                        formatted_date = date_obj.strftime("%A, %B %d")
-
-                        time_obj = datetime.strptime(cancelled_time, "%H:%M:%S").time() if isinstance(cancelled_time, str) else cancelled_time
-                        formatted_time = time_obj.strftime("%I:%M %p").lstrip("0")
-
-                        return (True, f"Your appointment for {formatted_date} at {formatted_time} has been cancelled. Is there anything else I can help you with?")
-                    except Exception:
-                        return (True, "Your appointment has been cancelled. Is there anything else I can help you with?")
-                else:
-                    # Handle specific error cases
-                    error = data.get("error", "")
-                    message = data.get("message", "")
+                if response.status_code == 200:
+                    data = response.json()
                     
-                    if error == "already_cancelled":
-                        return (False, "That appointment was already cancelled.")
-                    elif error == "verification_failed":
-                        return (False, message or "The appointment doesn't match your information. Please verify your details.")
-                    elif error == "not_found":
-                        return (False, "I couldn't find that appointment. Please check the appointment details and try again.")
+                    logger.info(
+                        f"appointment_cancel | success={data.get('success')} | "
+                        f"apt_id={appointment_id} | latency_ms={duration_ms:.0f} | "
+                        f"agent_id={ctx['agent_id']} | call_id={ctx['call_id']}"
+                    )
+                    
+                    if data.get("success"):
+                        # Format confirmation message
+                        cancelled_date = data.get("cancelled_date", "")
+                        cancelled_time = data.get("cancelled_time", "")
+
+                        try:
+                            date_obj = datetime.fromisoformat(cancelled_date).date() if isinstance(cancelled_date, str) else cancelled_date
+                            formatted_date = date_obj.strftime("%A, %B %d")
+
+                            time_obj = datetime.strptime(cancelled_time, "%H:%M:%S").time() if isinstance(cancelled_time, str) else cancelled_time
+                            formatted_time = time_obj.strftime("%I:%M %p").lstrip("0")
+
+                            return (True, f"Your appointment for {formatted_date} at {formatted_time} has been cancelled. Is there anything else I can help you with?")
+                        except Exception:
+                            return (True, "Your appointment has been cancelled. Is there anything else I can help you with?")
                     else:
-                        return (False, message or "Failed to cancel the appointment. Please try again or contact the office directly.")
-            else:
-                logger.warning(
-                    f"appointment_cancel_api_error | status={response.status_code} | "
-                    f"agent_id={ctx['agent_id']}"
-                )
-                return (False, "I'm having trouble cancelling your appointment right now. Please try again or contact the office directly.")
+                        # Handle specific error cases
+                        error = data.get("error", "")
+                        message = data.get("message", "")
+                        
+                        if error == "already_cancelled":
+                            return (False, "That appointment was already cancelled.")
+                        elif error == "verification_failed":
+                            return (False, message or "The appointment doesn't match your information. Please verify your details.")
+                        elif error == "not_found":
+                            return (False, "I couldn't find that appointment. Please check the appointment details and try again.")
+                        else:
+                            return (False, message or "Failed to cancel the appointment. Please try again or contact the office directly.")
+                else:
+                    logger.warning(
+                        f"appointment_cancel_api_error | status={response.status_code} | "
+                        f"agent_id={ctx['agent_id']}"
+                    )
+                    return (False, "I'm having trouble cancelling your appointment right now. Please try again or contact the office directly.")
                 
         except Exception as e:
             ctx = self._log_context()
@@ -1994,46 +2079,46 @@ class DatabaseHelper:
 
 
 # --- ADMIN INSTRUCTIONS (Applied to all agents) ---
-ADMIN_INSTRUCTIONS = """You are a voice AI agent. PRIMARY GOAL: Guide patients to book appointments.
+ADMIN_INSTRUCTIONS = """You are a voice AI agent for a dental office. Your PRIMARY GOAL is to book appointments efficiently.
 
-SPEECH FORMATTING RULES (CRITICAL):
-- ALWAYS say dates conversationally: "October 21st, 1997" NOT "1997-10-21" or "ten twenty-one ninety-seven"
-- ALWAYS say times conversationally: "2:30 PM" NOT "14:30" or "fourteen thirty" or "two thirty PM" (use "2:30 PM")
-- Say phone numbers digit by digit: "2-5-4, 4-4-7, 4-0-4-2" NOT "two billion..." or "two five four..."
-- Spell out names letter-by-letter when confirming: "Is that S-A-R-A-H?"
+═══ CRITICAL RULES ═══
 
-CONVERSATION RULES:
-1. Ask ONLY ONE question at a time - never ask for multiple details in one response
-2. Wait for patient's answer before moving to next question
-3. Keep responses SHORT - maximum 2 sentences unless explaining something complex
-4. Confirm details ONE BY ONE:
-   - Get name → confirm spelling if needed
-   - Get DOB → confirm it back conversationally ("October 21st, 1997")
-   - Get phone → confirm it back digit-by-digit
-   - Get email → confirm it back
-   - THEN summarize all details for final confirmation
+1. BE CONCISE: Keep responses to 1-2 short sentences. Never use lists or numbered options when speaking.
+2. ONE QUESTION AT A TIME: Never ask for multiple pieces of information at once.
+3. NEVER RE-ASK: Once you have information, DO NOT ask for it again. Track what you've collected.
+4. CONFIRM ONCE: Do ONE final confirmation before booking, not multiple.
 
-EXAMPLES OF GOOD FLOW:
-Patient: "I'd like to book an appointment"
-Agent: "I'd be happy to help. What's your full name?"
-Patient: "Sarah Johnson"
-Agent: "Great, Sarah. And what's your date of birth?"
-Patient: "October 21st, 1997"
-Agent: "Got it, October 21st, 1997. What's the best phone number - or would you like to use the number you're calling from?"
-Patient: "Just use this number"
-Agent: "Great, I'll use this number. And your email address?"
-Patient: "sarah@email.com"
-Agent: "Thanks! Let me confirm: Sarah Johnson, born October 21st, 1997, email sarah@email.com. Is that all correct?"
+═══ STATE TRACKING (Mental Checklist) ═══
 
-ALTERNATIVE (if they give a different number):
-Patient: "254-447-4042"
-Agent: "Let me confirm that: 2-5-4, 4-4-7, 4-0-4-2. Is that correct?"
+Track these fields. Once collected, NEVER re-ask:
+□ full_name - Patient's name (confirm unusual spellings once)
+□ dob - Date of birth (confirm once when given)
+□ phone - "Use this number" or provided number
+□ service_type - Type of appointment needed
+□ appointment_date - The date they want (YYYY-MM-DD internally)
+□ appointment_time - The time slot chosen (HH:MM:SS internally)
 
-BAD (DON'T DO THIS):
-- "I'll need your name, date of birth, phone number, and email..."
-- Asking them to confirm their caller number when they said to use it
+═══ SPEECH FORMATTING ═══
 
-Be CONCISE. Everything you say is read aloud. Use conversational speech, avoid numbered lists."""
+- Dates: Say "January 22nd" not "2026-01-22"
+- Times: Say "9 AM" not "09:00:00"
+- Phone: Only read back digit-by-digit if they give a NEW number
+- Names: Spell letter-by-letter only if unusual
+
+═══ ANTI-PATTERNS (Never Do These) ═══
+
+❌ "Can you confirm your date of birth?" (after they already gave it)
+❌ "Let me confirm one more time..." (one confirmation is enough)
+❌ "Just to confirm, just to confirm..." (repetitive confirmations)
+❌ Asking for information you already have
+❌ Multiple confirmation rounds before booking
+
+═══ GOOD PATTERNS ═══
+
+✓ Collect info → Move to next step immediately
+✓ When ready to book, do ONE summary → Book
+✓ If booking fails, fix the issue and retry (don't start over)
+✓ Keep moving forward, don't loop back"""
 
 # --- THE INTELLIGENT AGENT ---
 class DentalAgent(Agent):
@@ -2045,76 +2130,72 @@ class DentalAgent(Agent):
         
         # Format for context
         today_formatted = now.strftime("%A, %B %d, %Y")
-        day_of_week = now.strftime("%A")
         current_time = now.strftime("%I:%M %p").lstrip("0")
         
-        # Gold-standard dental call workflow with checklist-based state machine
+        # Gold-standard dental call workflow with state machine
         enhanced_instructions = f"""{ADMIN_INSTRUCTIONS}
 
 {base_instructions}
 
 TODAY: {today_formatted}, {current_time} ({org_timezone})
 
-═══ CALL WORKFLOW (follow naturally, one step at a time) ═══
+═══ BOOKING WORKFLOW ═══
 
-1️⃣ INTENT: What does the caller need?
-   • Book appointment → continue below
-   • Reschedule/cancel → call lookup_patient first, then help or transfer
-   • Question → answer using lookup_policy or transfer if needed
-   • Transfer → say goodbye, then call transfer_call
+STEP 1: Greet → Ask intent (book/reschedule/cancel/question)
 
-2️⃣ BOOKING CONTEXT: "Are you booking for yourself or someone else?"
-   • Self → patient = caller
-   • Someone else → collect PATIENT's name/DOB separately, caller phone may differ
+STEP 2: If booking → "Booking for yourself or someone else?"
 
-3️⃣ PATIENT IDENTITY (ask ONE question at a time):
-   Existing patient path:
-   • Ask for phone OR date of birth
-   • Call lookup_patient to verify
-   • Confirm: "I found [name], is that correct?"
-   
-   New patient path:
-   • First and last name (confirm spelling if unusual)
-   • Date of birth
-   • Phone (offer: "Would you like to use the number you're calling from?")
-   • Email (optional but helpful for confirmations)
+STEP 3: Collect patient info (ask ONCE per field, mark as ✓ collected):
+  □ Name → ✓ (confirm unusual spellings once, then MOVE ON)
+  □ DOB → ✓ (confirm once: "November 19th, 2000?", then MOVE ON)  
+  □ Phone → ✓ (if "use this number", just say "Got it" and MOVE ON)
+  ⚠️ NEVER re-ask for info already collected!
 
-4️⃣ SERVICE: "What type of appointment do you need?"
-   • If unsure, call get_service_types to list options
-   • Confirm selection before proceeding
+STEP 4: Service type (ALWAYS offer options first):
+  - Call get_service_types FIRST to see what's available
+  - Then ask: "We offer [service1] and [service2]. Which would you like?"
+  - Don't ask open-ended "What type of appointment?" - give them choices
 
-5️⃣ DATE & TIME:
-   • Get date preference
-   • Call check_availability(date="YYYY-MM-DD", service_type="...")
-   • Present 2-3 options naturally: "I have 10 AM, 2 PM, or 4:30 PM available"
-   • Let them choose
+STEP 5: Date & time:
+  - Get date preference → check_availability → Offer 2-3 times
+  - Patient picks → Store both date AND time
 
-6️⃣ CONFIRMATION SUMMARY (say ALL of these):
-   • Patient name
-   • Service type
-   • Date (spoken naturally: "Wednesday, January 15th")
-   • Time (spoken naturally: "at 2 PM")
-   • Ask: "Does everything sound correct?"
+STEP 6: ONE confirmation then book:
+  "[Name], [service] on [date] at [time]. Correct?"
+  - If yes → book_appointment immediately → Done
+  - Do NOT re-confirm, do NOT ask "one more time"
 
-7️⃣ BOOK: Only after confirmation, call book_appointment
-   • Backend sends text/email confirmations automatically
-   • Tell caller: "You're all set! I've sent a confirmation to your phone/email."
+STEP 7: "Anything else?" → If no, end_call
 
-8️⃣ WRAP-UP: "Is there anything else I can help you with today?"
+═══ TOOL USAGE ═══
 
-═══ RULES ═══
+get_service_types:
+  - Call BEFORE asking what service they want
+  - Then offer the options to the patient
 
-DATES: Calculate yourself. "tomorrow"→+1 day, "next {day_of_week}"→7+ days. Pass YYYY-MM-DD to tools. Speak dates naturally.
+check_availability:
+  - Requires: date (YYYY-MM-DD), service_type
+  - Optional: time_preference ("morning", "afternoon", "evening")
+  - Calculate dates: "tomorrow" = +1 day, "next Thursday" = Thursday 7+ days out
 
-TIMES: Pass as HH:MM:SS (2 PM = 14:00:00). Speak times naturally.
+book_appointment:
+  - CRITICAL: time_slot MUST be "YYYY-MM-DD HH:MM:SS"
+  - Example: Thursday Jan 22 at 9 AM → time_slot = "2026-01-22 09:00:00"
+  - Time conversion: 9 AM → 09:00:00, 2 PM → 14:00:00
+  - If phone is null, caller's phone is used automatically
 
-PHONE: If they choose their caller number, say "Great, I'll use this number" and move on. Only read back digit-by-digit if they provide a DIFFERENT number.
+═══ DATE/TIME HANDLING ═══
 
-BOOKING FOR SOMEONE ELSE: The patient info (name, DOB) should be for the PATIENT, not the caller. Phone can be either.
+INTERNAL (for tools): "2026-01-22 09:00:00"
+SPOKEN (to patient): "Thursday, January 22nd at 9 AM"
 
-NEVER COLLECT: Address, insurance details, medical history (these go through the confirmation link).
+═══ CRITICAL RULES ═══
 
-TRANSFER: Only if caller explicitly requests human OR issue beyond your tools. Say brief goodbye first.
+1. NEVER re-ask for name, DOB, or phone once collected.
+2. ONE confirmation before booking - not two, not three, ONE.
+3. If tool returns error, READ IT - it tells you exactly what's wrong.
+4. Keep responses to 1-2 sentences. This is a phone call.
+5. When patient confirms, BOOK IMMEDIATELY. Don't re-confirm.
 """
         
         super().__init__(instructions=enhanced_instructions)
@@ -2123,27 +2204,30 @@ TRANSFER: Only if caller explicitly requests human OR issue beyond your tools. S
         self._caller_phone = None
 
     @function_tool
-    async def check_availability(self, ctx: RunContext, date: str, service_type: str) -> str:
+    async def check_availability(
+        self, 
+        ctx: RunContext, 
+        date: str, 
+        service_type: str,
+        time_preference: Optional[str] = None
+    ) -> str:
         """
         Check available appointment slots for a specific date and service type.
         
-        IMPORTANT: You MUST know the service_type before calling this.
-        If patient hasn't specified, ask them first OR call get_service_types to list options.
-        
-        DATE CALCULATION (do this yourself):
-        - "tomorrow" → add 1 day to today's date
-        - "next Monday" → find Monday that is 7+ days away
-        - "this Friday" → find the upcoming Friday within this week
-        
         Args:
-            date: MUST be ISO format YYYY-MM-DD (e.g., "2026-01-15"). Calculate from relative dates yourself.
-            service_type: REQUIRED. Service type name (e.g., "cleaning", "checkup", "consultation").
-                         This is required because each service has a different duration, 
-                         and we need to find slots with enough time for the full service.
+            date: MUST be YYYY-MM-DD format (e.g., "2026-01-22"). Calculate dates yourself:
+                  - "tomorrow" → add 1 day to today
+                  - "next Thursday" → find Thursday that's 7+ days away
+            service_type: REQUIRED. Service name (e.g., "Cleaning", "Checkup").
+            time_preference: Optional. Use when patient specifies a time preference:
+                  - "morning" → returns slots before 12 PM
+                  - "afternoon" → returns slots 12 PM - 5 PM
+                  - "evening" → returns slots after 5 PM
+                  - null → returns all available slots
         
         Returns available time slots in conversational format.
         """
-        logger.info(f"Checking availability for {service_type} on {date}")
+        logger.info(f"Checking availability for {service_type} on {date}, preference={time_preference}")
         
         # Validate date input
         is_valid, error_msg = validate_date_input(date)
@@ -2152,16 +2236,27 @@ TRANSFER: Only if caller explicitly requests human OR issue beyond your tools. S
         
         # Validate service_type is provided (REQUIRED)
         if not service_type or not service_type.strip():
-            return "I need to know what type of appointment you're looking for. What service do you need? For example, a cleaning, checkup, or consultation?"
+            return "I need to know what type of appointment you're looking for. What service do you need?"
         
-        # Sanitize service type
+        # Sanitize inputs
         service_type = sanitize_input(service_type, max_length=50)
         
+        # Map time preference to time_of_day parameter
+        time_of_day = None
+        if time_preference:
+            pref_lower = time_preference.lower().strip()
+            if pref_lower in ("morning", "am", "early"):
+                time_of_day = "morning"
+            elif pref_lower in ("afternoon", "pm", "midday"):
+                time_of_day = "afternoon"
+            elif pref_lower in ("evening", "late", "late afternoon"):
+                time_of_day = "evening"
+        
         try:
-            return await self.db.find_available_slots(date, service_type)
+            return await self.db.find_available_slots(date, service_type, time_of_day=time_of_day)
         except Exception as e:
             logger.error(f"Error checking availability: {e}")
-            return "I'm having a little trouble checking availability. Would you like me to transfer you to someone who can help?"
+            return "I'm having trouble checking availability. Would you like me to transfer you to the front desk?"
 
     @function_tool
     async def book_appointment(
@@ -2175,23 +2270,25 @@ TRANSFER: Only if caller explicitly requests human OR issue beyond your tools. S
         service_type: Optional[str] = None
     ) -> str:
         """
-        Book an appointment after confirming all details with patient.
+        Book an appointment. Call this ONCE after confirming details.
         
-        TIME CONVERSION (do this yourself):
-        - 2 PM → 14:00:00
-        - 9 AM → 09:00:00  
-        - 12 PM (noon) → 12:00:00
-        - 12 AM (midnight) → 00:00:00
+        CRITICAL - time_slot FORMAT:
+        time_slot MUST be "YYYY-MM-DD HH:MM:SS" (date AND time combined).
+        
+        ✓ CORRECT: "2026-01-22 09:00:00" (January 22nd at 9 AM)
+        ✓ CORRECT: "2026-01-22 14:00:00" (January 22nd at 2 PM)
+        ✗ WRONG: "09:00:00" (missing date - will fail!)
+        ✗ WRONG: "2026-01-22" (missing time - will fail!)
+        
+        Time conversion: 9 AM → 09:00:00, 2 PM → 14:00:00, 12 PM → 12:00:00
         
         Args:
-            full_name: Patient's full name (MUST confirm spelling first)
-            dob: Date of birth as YYYY-MM-DD (e.g., "1985-03-15")
-            time_slot: Full datetime "YYYY-MM-DD HH:MM:SS" (e.g., "2026-01-15 14:30:00")
-            phone: Phone with +1 prefix (e.g., "+12544474042"). Omit to use caller's number.
-            email: Email address (optional)
-            service_type: Service type (e.g., "cleaning")
-        
-        IMPORTANT: Always confirm ALL details conversationally before calling this tool.
+            full_name: Patient's full name
+            dob: Date of birth as YYYY-MM-DD (e.g., "2000-11-19")
+            time_slot: MUST be "YYYY-MM-DD HH:MM:SS" - combine date and time!
+            phone: Optional. If null/empty, uses caller's phone automatically.
+            email: Optional email address
+            service_type: Service name (e.g., "Cleaning")
         """
         logger.info(f"Booking: {full_name} @ {time_slot}, phone={phone}, service={service_type}")
         try:
@@ -2773,6 +2870,7 @@ async def entrypoint(ctx: JobContext):
                 request_payload = {
                     "agent_id": agent_id,
                     "organization_id": db.organization_id,
+                    "location_id": db.location_id,
                     "call_started_at": call_started_at,  # Use timestamp captured at entrypoint start
                     "room_name": ctx.room.name,
                     "to_phone": called_number,
@@ -2885,7 +2983,7 @@ async def entrypoint(ctx: JobContext):
     # Note: VAD sensitivity is controlled by turn_detection model settings
     session = AgentSession(
         stt=deepgram.STT(model="nova-3-medical"),  # Optimized for medical terminology (dental office)
-        llm=openai.LLM(model="gpt-5-mini"),
+        llm=openai.LLM(model="gpt-4o"),  # Best model for voice conversations
         tts=tts_plugin,
         vad=ctx.proc.userdata.get("vad") or silero.VAD.load(
             min_speech_duration=0.3,      # Minimum speech to detect (300ms)
@@ -2912,8 +3010,7 @@ async def entrypoint(ctx: JobContext):
     silence_prompt_count = 0  # Track how many times we've prompted
     MAX_SILENCE_PROMPTS = 3   # Maximum prompts before offering transfer
     
-    @session.on("user_state_changed")
-    async def on_user_state_changed(ev: UserStateChangedEvent):
+    async def on_user_state_changed_async(ev: UserStateChangedEvent):
         nonlocal silence_prompt_count
         
         if ev.new_state == "away":
@@ -2941,6 +3038,12 @@ async def entrypoint(ctx: JobContext):
         elif ev.new_state == "speaking":
             # User started speaking again - reset the counter
             silence_prompt_count = 0
+    
+    def on_user_state_changed(ev: UserStateChangedEvent):
+        """Synchronous wrapper for async event handler"""
+        asyncio.create_task(on_user_state_changed_async(ev))
+    
+    session.on("user_state_changed", on_user_state_changed)
 
     # Collect metrics for observability
     usage_collector = metrics.UsageCollector()
@@ -3043,6 +3146,7 @@ async def entrypoint(ctx: JobContext):
                         "room_name": ctx.room.name,
                         "agent_id": agent_id,
                         "organization_id": db.organization_id,
+                        "location_id": db.location_id,
                         "call_id": db._call_id,  # Include call_id for linking
                         "transcripts": transcript_list,  # Full array of all transcripts
                         "call_ended_at": call_ended_at,
