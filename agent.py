@@ -12,6 +12,7 @@ from dateutil import parser as date_parser
 from dateutil.relativedelta import relativedelta
 from dotenv import load_dotenv
 import hashlib
+import time
 # Supabase import removed - agent now uses backend APIs exclusively
 import httpx
 
@@ -39,8 +40,6 @@ from livekit.plugins import openai, deepgram, cartesia, silero, noise_cancellati
 from livekit.plugins.turn_detector.multilingual import MultilingualModel
 
 # --- CONSTANTS ---
-DEFAULT_APPOINTMENT_DURATION_MINUTES = 30  # Fallback if service type duration not available
-
 # Retry configuration
 MAX_RETRIES = 3
 INITIAL_RETRY_DELAY = 0.1  # 100ms
@@ -52,6 +51,25 @@ API_TIMEOUT_SECONDS = 10.0  # Timeout for backend API calls
 
 # Fallback voice ID for Cartesia TTS (used when user's voice_id is empty or invalid)
 FALLBACK_VOICE_ID = "829ccd10-f8b3-43cd-b8a0-4aeaa81f3b30"
+
+
+def _get_backend_url() -> str:
+    """Return backend URL with ngrok HTTP→HTTPS fix (module-level for entrypoint use)."""
+    url = os.getenv("BACKEND_URL", "http://localhost:8000")
+    if url.startswith("http://") and "ngrok" in url:
+        return url.replace("http://", "https://", 1)
+    return url
+
+
+def _build_api_headers(extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    """Build API headers for entrypoint/standalone use (no DatabaseHelper)."""
+    headers = {"Content-Type": "application/json"}
+    api_key = os.getenv("AGENT_API_KEY")
+    if api_key:
+        headers["X-API-Key"] = api_key
+    if extra:
+        headers.update(extra)
+    return headers
 
 
 # --- METRICS COLLECTOR ---
@@ -77,11 +95,6 @@ class MetricsCollector:
         # Log slow requests (> 2 seconds)
         if duration_ms > 2000:
             logger.warning(f"Slow API call: {endpoint} took {duration_ms:.0f}ms")
-    
-    def record_db_query(self, success: bool = True):
-        self.metrics["db_queries"] += 1
-        if not success:
-            self.metrics["db_errors"] += 1
     
     def record_cache_hit(self):
         self.metrics["cache_hits"] += 1
@@ -247,6 +260,16 @@ def format_time_for_speech(time_str: str) -> str:
     except (ValueError, AttributeError):
         return time_str
 
+
+def format_date_with_weekday(date_str: str) -> str:
+    """Convert ISO date (YYYY-MM-DD) to 'Monday, January 13' format for confirmations."""
+    try:
+        date_obj = datetime.strptime(date_str, "%Y-%m-%d")
+        return date_obj.strftime("%A, %B %d")
+    except (ValueError, AttributeError):
+        return date_str
+
+
 def normalize_text_for_tts(text: str) -> str:
     """
     Normalize text for TTS compatibility by converting Unicode characters to ASCII equivalents.
@@ -322,14 +345,47 @@ def extract_phone_from_room_name(room_name: str) -> Optional[str]:
         return None
     
     # Pattern: CALL_ followed by phone number (with optional +) followed by underscore
-    # Examples: CALL_+12544474042_xxx, CALL_12544474042_xxx
     match = re.search(r'CALL_(\+?1?\d{10,})_', room_name)
     if match:
-        phone = match.group(1)
-        # Normalize the extracted phone number
-        return normalize_phone_number(phone)
-    
+        return normalize_phone_number(match.group(1))
     return None
+
+
+def extract_phones_from_participants(participants: list) -> Tuple[Optional[str], Optional[str]]:
+    """
+    Extract caller_phone and called_number from LiveKit SIP participants.
+    Returns (caller_phone, called_number). Checks attributes first, then metadata.
+    """
+    CALLER_KEYS = ("from", "caller-id", "caller", "callerNumber", "caller-number")
+    CALLED_KEYS = ("called-number", "to", "callee", "calledNumber")
+
+    def from_dict(d: dict) -> Tuple[Optional[str], Optional[str]]:
+        caller = next((d.get(k) for k in CALLER_KEYS if d.get(k)), None)
+        called = next((d.get(k) for k in CALLED_KEYS if d.get(k)), None)
+        return (caller, called)
+
+    caller_phone, called_number = None, None
+    for p in participants:
+        if getattr(p, "identity", None) and str(p.identity).startswith("agent"):
+            continue
+        if hasattr(p, "attributes") and p.attributes:
+            c, cn = from_dict(p.attributes)
+            caller_phone = caller_phone or c
+            called_number = called_number or cn
+            if caller_phone and called_number:
+                break
+        if (not caller_phone or not called_number) and hasattr(p, "metadata") and p.metadata:
+            try:
+                meta = json.loads(p.metadata) if isinstance(p.metadata, str) else p.metadata
+                c, cn = from_dict(meta)
+                caller_phone = caller_phone or c
+                called_number = called_number or cn
+                if caller_phone and called_number:
+                    break
+            except Exception:
+                pass
+    return (caller_phone, called_number)
+
 
 # --- DATE PARSING UTILITIES ---
 def parse_date_string(date_str: str, timezone: Optional[str] = None) -> str:
@@ -511,26 +567,14 @@ class DatabaseHelper:
     @async_retry(max_retries=2, exceptions=(Exception,))
     async def _fetch_agent_config_from_api(self) -> Dict[str, str]:
         """Fetch agent config from backend API (no direct DB access)."""
-        import time
         start_time = time.time()
-        
-        backend_url = os.getenv("BACKEND_URL", "http://localhost:8000")
-        api_key = os.getenv("AGENT_API_KEY")
-
-        # Auto-convert HTTP to HTTPS for ngrok URLs
-        if backend_url.startswith("http://") and "ngrok" in backend_url:
-            backend_url = backend_url.replace("http://", "https://", 1)
-
+        backend_url = self._get_backend_url()
         try:
             async with httpx.AsyncClient(follow_redirects=True, timeout=API_TIMEOUT_SECONDS) as client:
-                headers = {"Content-Type": "application/json"}
-                if api_key:
-                    headers["X-API-Key"] = api_key
-
                 response = await client.get(
                     f"{backend_url}/agents/agent/config",
                     params={"agent_id": self.agent_id},
-                    headers=headers,
+                    headers=self._api_headers(),
                 )
 
             duration_ms = (time.time() - start_time) * 1000
@@ -593,6 +637,20 @@ class DatabaseHelper:
             )
         return self.location_id
 
+    def _get_backend_url(self) -> str:
+        """Return backend URL with ngrok HTTP→HTTPS fix."""
+        return _get_backend_url()
+
+    def _api_headers(self, extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+        """Return base API headers. Merge with extra dict if provided."""
+        headers = {"Content-Type": "application/json"}
+        api_key = os.getenv("AGENT_API_KEY")
+        if api_key:
+            headers["X-API-Key"] = api_key
+        if extra:
+            headers.update(extra)
+        return headers
+
     def get_transfer_number(self) -> Optional[str]:
         """Get the transfer number for this organization."""
         return self.organization_transfer_number
@@ -613,15 +671,8 @@ class DatabaseHelper:
         Look up a patient via backend API.
         Returns dict with: found, multiple, count, message, patient
         """
-        import time
         start_time = time.time()
-        
-        backend_url = os.getenv("BACKEND_URL", "http://localhost:8000")
-        api_key = os.getenv("AGENT_API_KEY")
-
-        if backend_url.startswith("http://") and "ngrok" in backend_url:
-            backend_url = backend_url.replace("http://", "https://", 1)
-
+        backend_url = self._get_backend_url()
         try:
             organization_id = self._ensure_organization_id()
             location_id = self._ensure_location_id()
@@ -641,14 +692,10 @@ class DatabaseHelper:
                 payload["dob"] = dob
 
             async with httpx.AsyncClient(follow_redirects=True, timeout=API_TIMEOUT_SECONDS) as client:
-                headers = {"Content-Type": "application/json"}
-                if api_key:
-                    headers["X-API-Key"] = api_key
-
                 response = await client.post(
                     f"{backend_url}/patients/agent/lookup",
                     json=payload,
-                    headers=headers,
+                    headers=self._api_headers(),
                 )
 
                 duration_ms = (time.time() - start_time) * 1000
@@ -686,15 +733,8 @@ class DatabaseHelper:
         Create a new patient via backend API.
         Returns tuple: (success, message, patient_data)
         """
-        import time
         start_time = time.time()
-        
-        backend_url = os.getenv("BACKEND_URL", "http://localhost:8000")
-        api_key = os.getenv("AGENT_API_KEY")
-
-        if backend_url.startswith("http://") and "ngrok" in backend_url:
-            backend_url = backend_url.replace("http://", "https://", 1)
-
+        backend_url = self._get_backend_url()
         try:
             organization_id = self._ensure_organization_id()
             location_id = self._ensure_location_id()
@@ -716,21 +756,15 @@ class DatabaseHelper:
             if phone:
                 idem_source += f":{normalize_phone_number(phone)}"
             idempotency_key = hashlib.sha256(idem_source.encode()).hexdigest()[:32]
+            extra_headers = {"Idempotency-Key": idempotency_key}
+            if ctx["call_id"]:
+                extra_headers["X-Call-ID"] = ctx["call_id"]
 
             async with httpx.AsyncClient(follow_redirects=True, timeout=API_TIMEOUT_SECONDS) as client:
-                headers = {
-                    "Content-Type": "application/json",
-                    "Idempotency-Key": idempotency_key,
-                }
-                if api_key:
-                    headers["X-API-Key"] = api_key
-                if ctx["call_id"]:
-                    headers["X-Call-ID"] = ctx["call_id"]
-
                 response = await client.post(
                     f"{backend_url}/patients/agent",
                     json=payload,
-                    headers=headers,
+                    headers=self._api_headers(extra_headers),
                 )
 
                 duration_ms = (time.time() - start_time) * 1000
@@ -771,15 +805,8 @@ class DatabaseHelper:
         Update patient details via backend API.
         Returns tuple: (success, message)
         """
-        import time
         start_time = time.time()
-        
-        backend_url = os.getenv("BACKEND_URL", "http://localhost:8000")
-        api_key = os.getenv("AGENT_API_KEY")
-
-        if backend_url.startswith("http://") and "ngrok" in backend_url:
-            backend_url = backend_url.replace("http://", "https://", 1)
-
+        backend_url = self._get_backend_url()
         try:
             organization_id = self._ensure_organization_id()
             location_id = self._ensure_location_id()
@@ -797,17 +824,12 @@ class DatabaseHelper:
             if email:
                 payload["email"] = email.lower().strip()
 
+            extra = {"X-Call-ID": ctx["call_id"]} if ctx["call_id"] else {}
             async with httpx.AsyncClient(follow_redirects=True, timeout=API_TIMEOUT_SECONDS) as client:
-                headers = {"Content-Type": "application/json"}
-                if api_key:
-                    headers["X-API-Key"] = api_key
-                if ctx["call_id"]:
-                    headers["X-Call-ID"] = ctx["call_id"]
-
                 response = await client.patch(
                     f"{backend_url}/patients/agent/{patient_id}",
                     json=payload,
-                    headers=headers,
+                    headers=self._api_headers(extra),
                 )
 
                 duration_ms = (time.time() - start_time) * 1000
@@ -845,15 +867,8 @@ class DatabaseHelper:
         Optionally filter by service_type_id.
         Returns list of provider dicts.
         """
-        import time
         start_time = time.time()
-        
-        backend_url = os.getenv("BACKEND_URL", "http://localhost:8000")
-        api_key = os.getenv("AGENT_API_KEY")
-
-        if backend_url.startswith("http://") and "ngrok" in backend_url:
-            backend_url = backend_url.replace("http://", "https://", 1)
-
+        backend_url = self._get_backend_url()
         try:
             organization_id = self._ensure_organization_id()
             location_id = self._ensure_location_id()
@@ -867,14 +882,10 @@ class DatabaseHelper:
                 params["service_type_id"] = service_type_id
 
             async with httpx.AsyncClient(follow_redirects=True, timeout=API_TIMEOUT_SECONDS) as client:
-                headers = {"Content-Type": "application/json"}
-                if api_key:
-                    headers["X-API-Key"] = api_key
-
                 response = await client.get(
                     f"{backend_url}/providers/agent",
                     params=params,
-                    headers=headers,
+                    headers=self._api_headers(),
                 )
 
                 duration_ms = (time.time() - start_time) * 1000
@@ -940,32 +951,21 @@ class DatabaseHelper:
         Get all active service types for this organization via backend API.
         Returns list of service type dicts.
         """
-        import time
         start_time = time.time()
-        
-        backend_url = os.getenv("BACKEND_URL", "http://localhost:8000")
-        api_key = os.getenv("AGENT_API_KEY")
-
-        if backend_url.startswith("http://") and "ngrok" in backend_url:
-            backend_url = backend_url.replace("http://", "https://", 1)
-
+        backend_url = self._get_backend_url()
         try:
             organization_id = self._ensure_organization_id()
             location_id = self._ensure_location_id()
             ctx = self._log_context()
 
             async with httpx.AsyncClient(follow_redirects=True, timeout=API_TIMEOUT_SECONDS) as client:
-                headers = {"Content-Type": "application/json"}
-                if api_key:
-                    headers["X-API-Key"] = api_key
-
                 response = await client.get(
                     f"{backend_url}/service-types/agent",
                     params={
                         "organization_id": organization_id,
                         "location_id": location_id
                     },
-                    headers=headers,
+                    headers=self._api_headers(),
                 )
 
                 duration_ms = (time.time() - start_time) * 1000
@@ -1009,7 +1009,6 @@ class DatabaseHelper:
         to calculate proper availability (e.g., a 1-hour service won't be offered
         if there's an appointment 30 minutes into the slot).
         """
-        import time
         start_time = time.time()
         ctx = self._log_context()
         
@@ -1020,12 +1019,7 @@ class DatabaseHelper:
         try:
             organization_id = self._ensure_organization_id()
             location_id = self._ensure_location_id()
-            backend_url = os.getenv("BACKEND_URL", "http://localhost:8000")
-            api_key = os.getenv("AGENT_API_KEY")
-
-            # Auto-convert HTTP to HTTPS for ngrok URLs
-            if backend_url.startswith("http://") and "ngrok" in backend_url:
-                backend_url = backend_url.replace("http://", "https://", 1)
+            backend_url = self._get_backend_url()
 
             # Prepare request payload - service_type is required
             payload = {
@@ -1047,18 +1041,12 @@ class DatabaseHelper:
                 payload["max_time"] = max_time
 
             # Call backend API with timeout
+            extra = {"X-Call-ID": self._call_id} if self._call_id else {}
             async with httpx.AsyncClient(follow_redirects=True, timeout=API_TIMEOUT_SECONDS) as client:
-                headers = {"Content-Type": "application/json"}
-                if api_key:
-                    headers["X-API-Key"] = api_key
-                # Add correlation ID for request tracing
-                if self._call_id:
-                    headers["X-Call-ID"] = self._call_id
-
                 response = await client.post(
                     f"{backend_url}/providers/agent/available-slots",
                     json=payload,
-                    headers=headers,
+                    headers=self._api_headers(extra),
                 )
                 
                 # Record metrics
@@ -1131,7 +1119,6 @@ class DatabaseHelper:
         Generate idempotency key to prevent duplicate bookings on retry.
         Hash of (org_id, patient_id, provider_id, date, time, service_type_id, call_id)
         """
-        import hashlib
         org_id = self.organization_id or ""
         call_id = self._call_id or ""
         key_data = f"{org_id}:{patient_id}:{provider_id}:{appointment_date}:{appointment_time}:{service_type_id}:{call_id}"
@@ -1167,20 +1154,11 @@ class DatabaseHelper:
         Returns:
             Tuple of (success, error_message, api_response_data)
         """
-        import time
         start_time = time.time()
-
-        # Use internal organization_id and location_id (prevents drift/mismatches)
         organization_id = self._ensure_organization_id()
         location_id = self._ensure_location_id()
         ctx = self._log_context()
-
-        backend_url = os.getenv("BACKEND_URL", "http://localhost:8000")
-        api_key = os.getenv("AGENT_API_KEY")
-
-        # Auto-convert HTTP to HTTPS for ngrok URLs
-        if backend_url.startswith("http://") and "ngrok" in backend_url:
-            backend_url = backend_url.replace("http://", "https://", 1)
+        backend_url = self._get_backend_url()
 
         # Generate idempotency key to prevent duplicate bookings on retry
         idempotency_key = self._generate_idempotency_key(
@@ -1205,17 +1183,10 @@ class DatabaseHelper:
 
         try:
             async with httpx.AsyncClient(follow_redirects=True, timeout=API_TIMEOUT_SECONDS) as client:
-                headers = {
-                    "Content-Type": "application/json",
-                    "Idempotency-Key": idempotency_key,
-                }
-                if api_key:
-                    headers["X-API-Key"] = api_key
-
                 resp = await client.post(
                     f"{backend_url}/appointments/agent",
                     json=payload,
-                    headers=headers,
+                    headers=self._api_headers({"Idempotency-Key": idempotency_key}),
                 )
 
                 duration_ms = (time.time() - start_time) * 1000
@@ -1612,12 +1583,8 @@ class DatabaseHelper:
             else:
                 notify_note = " I've sent you a text and email confirmation."
 
-            formatted_date = datetime.strptime(appointment_date_str, "%Y-%m-%d").strftime(
-                "%A, %B %d"
-            )
-            formatted_time = datetime.strptime(appointment_time_str, "%H:%M:%S").strftime(
-                "%I:%M %p"
-            ).lstrip("0")
+            formatted_date = format_date_with_weekday(appointment_date_str)
+            formatted_time = format_time_for_speech(appointment_time_str)
 
             return (
                 True,
@@ -1637,15 +1604,8 @@ class DatabaseHelper:
 
     async def lookup_policy(self, topic: str) -> str:
         """Search knowledge base for policy/FAQ information via backend API."""
-        import time
         start_time = time.time()
-        
-        backend_url = os.getenv("BACKEND_URL", "http://localhost:8000")
-        api_key = os.getenv("AGENT_API_KEY")
-
-        if backend_url.startswith("http://") and "ngrok" in backend_url:
-            backend_url = backend_url.replace("http://", "https://", 1)
-
+        backend_url = self._get_backend_url()
         try:
             organization_id = self._ensure_organization_id()
             location_id = self._ensure_location_id()
@@ -1659,14 +1619,10 @@ class DatabaseHelper:
             }
 
             async with httpx.AsyncClient(follow_redirects=True, timeout=API_TIMEOUT_SECONDS) as client:
-                headers = {"Content-Type": "application/json"}
-                if api_key:
-                    headers["X-API-Key"] = api_key
-
                 response = await client.post(
                     f"{backend_url}/knowledge-base/agent/search",
                     json=payload,
-                    headers=headers,
+                    headers=self._api_headers(),
                 )
 
                 duration_ms = (time.time() - start_time) * 1000
@@ -1862,15 +1818,8 @@ class DatabaseHelper:
         Can search by patient_id, name, or phone.
         By default, only returns future/current appointments.
         """
-        import time
         start_time = time.time()
-        
-        backend_url = os.getenv("BACKEND_URL", "http://localhost:8000")
-        api_key = os.getenv("AGENT_API_KEY")
-
-        if backend_url.startswith("http://") and "ngrok" in backend_url:
-            backend_url = backend_url.replace("http://", "https://", 1)
-
+        backend_url = self._get_backend_url()
         try:
             organization_id = self._ensure_organization_id()
             location_id = self._ensure_location_id()
@@ -1890,14 +1839,10 @@ class DatabaseHelper:
                 payload["name"] = name
 
             async with httpx.AsyncClient(follow_redirects=True, timeout=API_TIMEOUT_SECONDS) as client:
-                headers = {"Content-Type": "application/json"}
-                if api_key:
-                    headers["X-API-Key"] = api_key
-
                 response = await client.post(
                     f"{backend_url}/appointments/agent/lookup",
                     json=payload,
-                    headers=headers,
+                    headers=self._api_headers(),
                 )
 
             duration_ms = (time.time() - start_time) * 1000
@@ -1926,12 +1871,10 @@ class DatabaseHelper:
                     provider_name = apt.get("provider_name", "a provider")
 
                     try:
-                        date_obj = datetime.fromisoformat(apt_date).date() if isinstance(apt_date, str) else apt_date
-                        formatted_date = date_obj.strftime("%A, %B %d")
-
-                        time_obj = datetime.strptime(apt_time, "%H:%M:%S").time() if isinstance(apt_time, str) else apt_time
-                        formatted_time = time_obj.strftime("%I:%M %p").lstrip("0")
-
+                        raw_date = str(apt_date).split("T")[0] if apt_date else ""
+                        raw_time = str(apt_time) if apt_time else ""
+                        formatted_date = format_date_with_weekday(raw_date) if len(raw_date) == 10 else str(apt_date)
+                        formatted_time = format_time_for_speech(raw_time) if ":" in raw_time else str(apt_time)
                         appointment_text = f"{formatted_date} at {formatted_time} with {provider_name} for {service}"
                         appointments_list.append(appointment_text)
                         appointment_details.append({
@@ -1984,15 +1927,8 @@ class DatabaseHelper:
         Cancel an appointment via backend API. Requires appointment_id.
         Optionally verify patient identity with patient_id, name, or phone.
         """
-        import time
         start_time = time.time()
-        
-        backend_url = os.getenv("BACKEND_URL", "http://localhost:8000")
-        api_key = os.getenv("AGENT_API_KEY")
-
-        if backend_url.startswith("http://") and "ngrok" in backend_url:
-            backend_url = backend_url.replace("http://", "https://", 1)
-
+        backend_url = self._get_backend_url()
         try:
             organization_id = self._ensure_organization_id()
             location_id = self._ensure_location_id()
@@ -2012,17 +1948,12 @@ class DatabaseHelper:
             if reason:
                 payload["reason"] = reason[:500]  # Max 500 chars
 
+            extra = {"X-Call-ID": ctx["call_id"]} if ctx["call_id"] else {}
             async with httpx.AsyncClient(follow_redirects=True, timeout=API_TIMEOUT_SECONDS) as client:
-                headers = {"Content-Type": "application/json"}
-                if api_key:
-                    headers["X-API-Key"] = api_key
-                if ctx["call_id"]:
-                    headers["X-Call-ID"] = ctx["call_id"]
-
                 response = await client.post(
                     f"{backend_url}/appointments/agent/cancel",
                     json=payload,
-                    headers=headers,
+                    headers=self._api_headers(extra),
                 )
 
                 duration_ms = (time.time() - start_time) * 1000
@@ -2043,12 +1974,10 @@ class DatabaseHelper:
                         cancelled_time = data.get("cancelled_time", "")
 
                         try:
-                            date_obj = datetime.fromisoformat(cancelled_date).date() if isinstance(cancelled_date, str) else cancelled_date
-                            formatted_date = date_obj.strftime("%A, %B %d")
-
-                            time_obj = datetime.strptime(cancelled_time, "%H:%M:%S").time() if isinstance(cancelled_time, str) else cancelled_time
-                            formatted_time = time_obj.strftime("%I:%M %p").lstrip("0")
-
+                            date_str = str(cancelled_date).split("T")[0] if cancelled_date else ""
+                            time_str = str(cancelled_time) if cancelled_time else ""
+                            formatted_date = format_date_with_weekday(date_str) if len(date_str) == 10 else str(cancelled_date)
+                            formatted_time = format_time_for_speech(time_str) if ":" in time_str else str(cancelled_time)
                             return (True, f"Your appointment for {formatted_date} at {formatted_time} has been cancelled. Is there anything else I can help you with?")
                         except Exception:
                             return (True, "Your appointment has been cancelled. Is there anything else I can help you with?")
@@ -2705,90 +2634,20 @@ async def entrypoint(ctx: JobContext):
     # If called_number not in metadata, try to get it from SIP participant attributes (fallback)
     if not called_number:
         try:
-            # List participants in the room to find the SIP participant
             participants_response = await ctx.api.room.list_participants(
                 api.ListParticipantsRequest(room=ctx.room.name)
             )
-            
-            # Find the SIP participant (non-agent participant)
-            for participant in participants_response.participants:
-                # Skip agent participants
-                if participant.identity and participant.identity.startswith("agent"):
-                    continue
-                    
-                # SIP participants have attributes that include both caller and called numbers
-                # The caller number is the patient's phone number
-                # The called number is the dental office number
-                if hasattr(participant, 'attributes') and participant.attributes:
-                    # Get caller's phone number (patient's number)
-                    if not caller_phone:
-                        caller_phone = (
-                            participant.attributes.get("from") or
-                            participant.attributes.get("caller-id") or
-                            participant.attributes.get("caller") or
-                            participant.attributes.get("callerNumber") or
-                            participant.attributes.get("caller-number")
-                        )
-                        if caller_phone:
-                            logger.info(f"Found caller phone number from participant attributes: {caller_phone}")
-                            print(f"[CONSOLE] Caller phone number: {caller_phone}")
-                    
-                    # Check for called number in attributes (dental office number)
-                    # Common attribute keys: "called-number", "to", "callee", "calledNumber"
-                    if not called_number:
-                        called_number = (
-                            participant.attributes.get("called-number") or
-                            participant.attributes.get("to") or
-                            participant.attributes.get("callee") or
-                            participant.attributes.get("calledNumber")
-                        )
-                        if called_number:
-                            logger.info(f"Found called number (dental office number) from participant attributes: {called_number}")
-                            print(f"[CONSOLE] Called number (dental office): {called_number}")
-                    
-                    # If we found both, we can break
-                    if caller_phone and called_number:
-                        break
-                
-                # Also check participant metadata if attributes don't have it
-                if (not caller_phone or not called_number) and hasattr(participant, 'metadata') and participant.metadata:
-                    try:
-                        metadata = json.loads(participant.metadata) if participant.metadata else {}
-                        
-                        if not caller_phone:
-                            caller_phone = (
-                                metadata.get("from") or
-                                metadata.get("caller-id") or
-                                metadata.get("caller") or
-                                metadata.get("callerNumber") or
-                                metadata.get("caller-number")
-                            )
-                            if caller_phone:
-                                logger.info(f"Found caller phone number in participant metadata: {caller_phone}")
-                                print(f"[CONSOLE] Caller phone number: {caller_phone}")
-                        
-                        if not called_number:
-                            called_number = (
-                                metadata.get("called-number") or
-                                metadata.get("to") or
-                                metadata.get("callee") or
-                                metadata.get("calledNumber")
-                            )
-                            if called_number:
-                                logger.info(f"Found called number in participant metadata: {called_number}")
-                                print(f"[CONSOLE] Called number (dental office): {called_number}")
-                    except Exception:
-                        pass
-            
-            if not called_number:
-                logger.warning("Could not determine called number (dental office number) from participants")
-            else:
+            caller_phone, called_number = extract_phones_from_participants(participants_response.participants)
+            if caller_phone:
+                logger.info(f"Found caller phone number from participant attributes: {caller_phone}")
+                print(f"[CONSOLE] Caller phone number: {caller_phone}")
+            if called_number:
                 logger.info(f"Dental office number that was called: {called_number}")
                 print(f"[CONSOLE] Called number (dental office): {called_number}")
-                
+            else:
+                logger.warning("Could not determine called number (dental office number) from participants")
         except Exception as e:
             logger.warning(f"Failed to get phone numbers from participants: {e}")
-            # Continue - don't fail the call if we can't get the numbers
     
     # Final fallback: Try to extract caller phone from room name if still not found
     if not caller_phone:
@@ -2844,28 +2703,12 @@ async def entrypoint(ctx: JobContext):
     # Background task: Notify backend about call creation (non-blocking)
     async def notify_backend_call_creation():
         """Notify backend about call creation in the background"""
-        import hashlib
-        
-        backend_url = os.getenv("BACKEND_URL", "http://localhost:8000")
-        api_key = os.getenv("AGENT_API_KEY")
-
-        # Auto-convert HTTP to HTTPS for ngrok URLs
-        if backend_url.startswith("http://") and "ngrok" in backend_url:
-            backend_url = backend_url.replace("http://", "https://", 1)
-
-        # Generate idempotency key to prevent duplicate call records on retry
-        idempotency_data = f"{agent_id}:{db.organization_id}:{ctx.room.name}"
-        idempotency_key = hashlib.sha256(idempotency_data.encode()).hexdigest()[:32]
+        idempotency_key = hashlib.sha256(
+            f"{agent_id}:{db.organization_id}:{ctx.room.name}".encode()
+        ).hexdigest()[:32]
 
         try:
             async with httpx.AsyncClient(follow_redirects=True, timeout=10.0) as client:
-                headers = {
-                    "Content-Type": "application/json",
-                    "Idempotency-Key": idempotency_key,
-                }
-                if api_key:
-                    headers["X-API-Key"] = api_key
-
                 # Prepare request payload
                 request_payload = {
                     "agent_id": agent_id,
@@ -2882,9 +2725,9 @@ async def entrypoint(ctx: JobContext):
                     request_payload["from_phone"] = caller_phone
 
                 response = await client.post(
-                    f"{backend_url}/calls/agent",
+                    f"{_get_backend_url()}/calls/agent",
                     json=request_payload,
-                    headers=headers,
+                    headers=_build_api_headers({"Idempotency-Key": idempotency_key}),
                 )
                 if response.status_code in (200, 201):
                     result = response.json()
@@ -3106,53 +2949,31 @@ async def entrypoint(ctx: JobContext):
 
     async def send_full_transcript_on_shutdown():
         """Send complete transcript to backend when call ends"""
-        import hashlib
-        
         if not transcript_list:
             logger.info("No transcripts to send")
             return
-        
-        backend_url = os.getenv("BACKEND_URL", "http://localhost:8000")
-        api_key = os.getenv("AGENT_API_KEY")
-        
-        # Auto-convert HTTP to HTTPS for ngrok URLs
-        if backend_url.startswith("http://") and "ngrok" in backend_url:
-            backend_url = backend_url.replace("http://", "https://", 1)
-        
-        call_ended_at = datetime.now().isoformat()
-        
-        # Generate idempotency key to prevent duplicate transcripts on retry
-        # Use call_id (most stable) or fall back to room_name
-        # This prevents duplicates even if retries happen across minute boundaries
+
         idempotency_base = db._call_id if db._call_id else ctx.room.name
-        idempotency_data = f"transcript:{idempotency_base}:{agent_id}"
-        idempotency_key = hashlib.sha256(idempotency_data.encode()).hexdigest()[:32]
-        
+        idempotency_key = hashlib.sha256(f"transcript:{idempotency_base}:{agent_id}".encode()).hexdigest()[:32]
+        extra = {"Idempotency-Key": idempotency_key}
+        if db._call_id:
+            extra["X-Call-ID"] = db._call_id
+
         try:
             async with httpx.AsyncClient(follow_redirects=True, timeout=10.0) as client:
-                headers = {
-                    "Content-Type": "application/json",
-                    "Idempotency-Key": idempotency_key,
-                }
-                if api_key:
-                    headers["X-API-Key"] = api_key
-                # Add call_id for correlation if available
-                if db._call_id:
-                    headers["X-Call-ID"] = db._call_id
-                
                 response = await client.post(
-                    f"{backend_url}/calls/agent/transcript/rough",
+                    f"{_get_backend_url()}/calls/agent/transcript/rough",
                     json={
                         "room_name": ctx.room.name,
                         "agent_id": agent_id,
                         "organization_id": db.organization_id,
                         "location_id": db.location_id,
-                        "call_id": db._call_id,  # Include call_id for linking
-                        "transcripts": transcript_list,  # Full array of all transcripts
-                        "call_ended_at": call_ended_at,
+                        "call_id": db._call_id,
+                        "transcripts": transcript_list,
+                        "call_ended_at": datetime.now().isoformat(),
                         "total_turns": len(transcript_list),
                     },
-                    headers=headers,
+                    headers=_build_api_headers(extra),
                 )
                 if response.status_code in (200, 201):
                     logger.info(
